@@ -13,7 +13,8 @@ COPY backend/pyproject.toml ./
 COPY backend/volvodash ./volvodash
 RUN pip install --no-cache-dir .
 COPY --from=web /web/dist ./static
-ENV VOLVODASH_STATIC=/app/static VOLVODASH_DATA=/data PORT=8000
+ARG VERSION=unknown
+ENV VOLVODASH_VERSION=$VERSION VOLVODASH_STATIC=/app/static VOLVODASH_DATA=/data PORT=8000
 VOLUME /data
 EXPOSE 8000
 HEALTHCHECK --interval=60s --timeout=5s --retries=3 \

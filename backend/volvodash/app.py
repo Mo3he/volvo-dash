@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 
-from . import sim
+from . import __version__, sim
 from .clock import Clock, ManualClock, SimClock
 from .collector import Collector
 from .db import DB, DEFAULT_SETTINGS, SECRET_SETTINGS, get_settings, row_dict
@@ -279,6 +279,7 @@ async def status() -> dict[str, Any]:
     vin = ctx.client.vin
     return {
         "now": ctx.clock.now(),
+        "version": __version__,
         "settings": {k: settings[k] for k in ("vehicle_name", "units", "currency", "timezone")},
         "vehicle": {
             "model": (vehicle.get("descriptions") or {}).get("model"),

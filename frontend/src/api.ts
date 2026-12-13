@@ -179,6 +179,7 @@ export type MonthChange = Record<Compared, number | null>
 
 export interface Status {
   now: number
+  version: string
   settings: { vehicle_name: string; units: 'km' | 'mi'; currency: string; timezone: string }
   vehicle: { model: string | null; year: number | null; colour: string | null; vin_tail: string | null; capacity_kwh: number | null; image: string | null }
   connection: {

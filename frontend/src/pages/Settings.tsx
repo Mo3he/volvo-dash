@@ -12,6 +12,7 @@ export function Settings({ status }: { status: Status }) {
       <Places status={status} />
       <Data />
       <Password sim={!!status.connection.sim} />
+      <About version={status.version} />
     </>
   )
 }
@@ -489,6 +490,20 @@ function Password({ sim }: { sim: boolean }) {
         <button className="btn" onClick={async () => { await api('/logout', 'POST'); window.location.reload() }}>Sign out</button>
         {note}
       </div>
+    </div>
+  )
+}
+
+function About({ version }: { version: string }) {
+  return (
+    <div className="card stack">
+      <h2>About</h2>
+      <div className="kv" style={{ maxWidth: 520 }}>
+        <span>Version</span><span>{version}</span>
+      </div>
+      <p className="hint">
+        Updates and what changed in each: <a href="https://github.com/Mo3he/volvo-dash/releases" target="_blank" rel="noreferrer">releases on GitHub</a>.
+      </p>
     </div>
   )
 }
