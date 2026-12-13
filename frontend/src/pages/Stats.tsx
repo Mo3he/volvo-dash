@@ -1,6 +1,6 @@
 import { Bar, BarChart, CartesianGrid, Cell, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { useLive } from '../api'
-import { axis, Empty, Tile, Tip, split, usePeriod } from '../components'
+import { axis, Empty, StatsMode, Tile, Tip, split, usePeriod } from '../components'
 import {
   bucketLabel, dist, distUnit, distValue, duration, efficiency, efficiencyUnit, efficiencyValue, kwh, money,
 } from '../format'
@@ -32,7 +32,10 @@ export function Stats() {
     <>
       <div className="page-head">
         <h1>Stats</h1>
-        {picker}
+        <div className="row">
+          <StatsMode />
+          {picker}
+        </div>
       </div>
 
       <div className="grid tiles">
@@ -112,7 +115,7 @@ export function Stats() {
   )
 }
 
-function Bars({ data, children }: { data: any[]; children: React.ReactNode }) {
+export function Bars({ data, children }: { data: any[]; children: React.ReactNode }) {
   return (
     <div className="chart" style={{ height: 220 }}>
       <ResponsiveContainer>

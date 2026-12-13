@@ -26,6 +26,12 @@ Volvo ID. No reverse-engineered libraries.
   the range that works out to on a full charge.
 - **Stats**: distance, energy charged (AC vs DC), cost, and consumption by
   outside temperature, over any period.
+- **Monthly** (under Stats): one row per calendar month since logging began:
+  trips, distance, driving time, energy used, consumption, energy charged (AC
+  vs DC), sessions, cost, cost per 100 km, odometer and average outside
+  temperature, with the change from the month before and from a year earlier,
+  a chart across months and CSV export. A trip or charge counts in the month it
+  started in, in your timezone. Also as JSON at `/api/months` (metric units).
 - **Controls**: lock, start climate, stop climate.
 - **Notifications**: a webhook (ntfy, Discord, Slack) for trip and charging
   events, and for when the Volvo sign-in lapses.
@@ -87,7 +93,7 @@ docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
 From source (Python 3.11+ and Node 20.19+ or 22.13+):
 
 ```sh
-./dev.sh sim    # simulated EX40 with a month of history, no account needed
+./dev.sh sim    # simulated EX40 with over a year of history, no account needed
 ./dev.sh        # the real thing
 ```
 
@@ -201,7 +207,8 @@ cd frontend && npm run dev         # hot reload on :5173, proxies /api to :8000
 |---|---|
 | `VOLVODASH_DATA` | Data directory (default `./data`) |
 | `VOLVODASH_SIM` | `ex40`, `live` or `sparse`: run against the simulator, in a separate `sim.db` |
-| `VOLVODASH_SIM_DAYS` | Days of history to simulate at startup (default 30) |
+| `VOLVODASH_SIM_DAYS` | Days of history to simulate at startup, polled like a real car (default 30) |
+| `VOLVODASH_SIM_HISTORY_DAYS` | Days before those, filled in as trips and charges without polling (default 400; `0` for none). Rebuild drops them |
 | `VOLVODASH_SIM_SPEED` | How much faster than real time the simulator runs (default 20) |
 | `VOLVODASH_TLS` | `off` serves plain http, for running behind a proxy that does https (default: https with its own certificate) |
 | `VOLVODASH_TLS_HOSTS` | Comma-separated addresses the dashboard's own certificate should cover |
@@ -219,6 +226,7 @@ backend/volvodash/
   enrich.py     addresses, temperature, webhooks
   sim.py        simulated car and fake Volvo API
   app.py        HTTP API and static files
+  months.py     totals, and month by month
   db.py         SQLite schema and migrations
 frontend/src/   React app (Vite, Recharts, Leaflet)
 ```

@@ -344,6 +344,13 @@ code { background: var(--wash); padding: 1px 5px; border-radius: 5px; font-size:
 table.plain { width: 100%; border-collapse: collapse; font-size: 14px; }
 table.plain th { text-align: left; color: var(--muted); font-weight: 550; font-size: 12px; padding: 4px 8px 4px 0; }
 table.plain td { padding: 8px 8px 8px 0; border-top: 1px solid var(--grid); }
+.scroll { overflow-x: auto; }
+table.plain.months { white-space: nowrap; font-size: 13px; }
+table.plain.months th, table.plain.months td { padding: 4px 0 4px 8px; }
+table.plain.months .right { text-align: right; }
+table.plain.months :first-child { padding-left: 0; }
+table.plain.months tr.on { background: var(--wash); }
+.seg.wrap { flex-wrap: wrap; }
 .login { max-width: 380px; margin: 12vh auto 0; }
 @media (min-width: 521px) { .hero.no-car { grid-template-columns: auto minmax(0, 1fr); } }
 

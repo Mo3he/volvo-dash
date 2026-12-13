@@ -139,6 +139,20 @@ export function usePeriod(initial: PeriodKey = '30d') {
   return { query, picker }
 }
 
+/** The two views of the Stats page. */
+export function StatsMode() {
+  const path = usePath()
+  return (
+    <div className="seg" role="group" aria-label="View">
+      {[['/stats', 'By period'], ['/stats/monthly', 'Monthly']].map(([to, label]) => (
+        <button key={to} className={path === to ? 'on' : ''} aria-pressed={path === to} onClick={() => go(to)}>
+          {label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
 /** Battery level as a ring, with a tick at the charge limit. */
 export function BatteryRing({ soc, target, children }: { soc: number; target?: number | null; children?: ReactNode }) {
   const r = 80

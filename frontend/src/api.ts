@@ -144,6 +144,39 @@ export interface AfterCharge {
   full_range_km: number | null
 }
 
+/** One calendar month, in local time. Metric, like everything stored. */
+export interface Month {
+  /** "2026-12" */
+  month: string
+  /** The current month, so far. */
+  to_date: boolean
+  /** Set on the first month: when logging began. */
+  logged_from: number | null
+  trips: number
+  distance_km: number
+  drive_seconds: number
+  used_kwh: number | null
+  efficiency: number | null
+  charges: number
+  ac_kwh: number
+  dc_kwh: number
+  charged_kwh: number
+  cost: number | null
+  unpriced_charges: number
+  cost_per_100km: number | null
+  odo_start: number | null
+  odo_end: number | null
+  temp_c: number | null
+  /** This month minus that one. Null when either has nothing logged. */
+  vs_previous: MonthChange | null
+  vs_last_year: MonthChange | null
+}
+
+type Compared =
+  | 'trips' | 'distance_km' | 'drive_seconds' | 'used_kwh' | 'efficiency' | 'charges'
+  | 'ac_kwh' | 'dc_kwh' | 'charged_kwh' | 'cost' | 'cost_per_100km' | 'temp_c'
+export type MonthChange = Record<Compared, number | null>
+
 export interface Status {
   now: number
   settings: { vehicle_name: string; units: 'km' | 'mi'; currency: string; timezone: string }

@@ -23,6 +23,7 @@ from typing import Any, Callable
 import httpx
 
 from .clock import Clock
+from .db import DEFAULT_SETTINGS, get_settings
 
 VIN = "YV1SIMULATED00001"
 CAPACITY_KWH = 79.0
@@ -226,6 +227,7 @@ class SimCar:
         if d["done"] >= d["km"] - 1e-9:
             self.truth["drives"].append({
                 "start": d["started"], "end": self.t, "km": d["km"], "to": d["to"],
+                "from": self.where, "soc_start": d["soc_start"], "soc_end": self.soc,
                 "kwh": (d["soc_start"] - self.soc) / 100 * CAPACITY_KWH,
             })
             self.where = d["to"]
@@ -479,6 +481,73 @@ def connect(db: Any, clock: Clock) -> None:
         "vin": VIN, "modelYear": 2026, "batteryCapacityKWH": CAPACITY_KWH,
         "externalColour": "Vapour Grey", "descriptions": {"model": "EX40"},
     })
+
+
+def backfill(db: Any, car: SimCar, until: float) -> None:
+    """Older history, written straight into trips and charges.
+
+    Polling a year of driving takes minutes, so the car lives it unobserved and
+    what it did is recorded directly. There is no raw log behind these rows, so
+    a Rebuild drops them.
+    """
+    home = db.one("SELECT * FROM places WHERE name = 'Home'")
+    default_price = get_settings(db)["default_price_per_kwh"]
+    odo = car.odo
+
+    def reading(ts: float) -> None:
+        db.insert("observations", {"t": ts, "odometer_km": int(odo), "odometer_ts": ts})
+
+    reading(car.t)
+    car.advance(until)
+
+    drives: list[dict[str, Any]] = []
+    for d in car.truth["drives"]:
+        # Short stops are stitched together, as the detector does.
+        if drives and d["start"] - drives[-1]["end"] <= DEFAULT_SETTINGS["merge_gap_s"]:
+            last = drives[-1]
+            last.update(end=d["end"], to=d["to"], soc_end=d["soc_end"],
+                        km=last["km"] + d["km"], kwh=last["kwh"] + d["kwh"])
+        else:
+            drives.append(dict(d))
+
+    history = sorted(drives + car.truth["charges"], key=lambda e: e["start"])
+    where = "home"
+    for e in history:
+        hours = (e["end"] - e["start"]) / 3600
+        if "km" in e:
+            (start_name, slat, slon), (end_name, elat, elon) = SPOTS[e["from"]], SPOTS[e["to"]]
+            db.insert("trips", {
+                "started_at": e["start"], "ended_at": e["end"],
+                "odo_start": int(odo), "odo_end": int(odo + e["km"]),
+                "distance_km": round(e["km"], 1),
+                "soc_start": round(e["soc_start"]), "soc_end": round(e["soc_end"]),
+                "energy_kwh": round(e["kwh"], 2), "energy_source": "car",
+                "efficiency": round(e["kwh"] / e["km"] * 100, 1),
+                "avg_speed_kmh": round(e["km"] / hours, 1),
+                "start_lat": slat, "start_lon": slon, "end_lat": elat, "end_lon": elon,
+                "start_place": start_name, "end_place": end_name,
+                "temp_c": outside_temp(e["start"]),
+            })
+            odo += e["km"]
+            where = e["to"]
+            reading(e["end"])
+        else:
+            name, lat, lon = SPOTS[where]
+            place = home if where == "home" else None
+            energy = round(e["wall_kwh"], 2)
+            db.insert("charges", {
+                "started_at": e["start"], "ended_at": e["end"], "charge_type": e["type"],
+                "soc_start": round(e["soc_start"]), "soc_end": round(e["soc_end"]),
+                "energy_kwh": energy, "energy_metered_kwh": energy, "metered_coverage": 1.0,
+                "energy_soc_kwh": round((e["soc_end"] - e["soc_start"]) / 100 * CAPACITY_KWH, 2),
+                "energy_source": "metered",
+                "avg_power_kw": round(energy / hours, 1),
+                "max_power_kw": AC_KW if e["type"] == "AC" else 148.0,
+                "lat": lat, "lon": lon, "odometer_km": int(odo),
+                "place_id": place["id"] if place else None,
+                "place_name": place["name"] if place else name,
+                "price_per_kwh": place["price_per_kwh"] if place else default_price,
+            })
 
 
 def default_start(days: int) -> float:

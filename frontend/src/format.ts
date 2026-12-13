@@ -124,3 +124,8 @@ export function bucketLabel(key: string, unit: 'day' | 'week' | 'month'): string
   const f = (o: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', ...o }).format(d)
   return unit === 'month' ? f({ month: 'short', year: '2-digit' }) : f({ day: 'numeric', month: 'short' })
 }
+
+/** "December 2026" (or "Dec 2026") for a month key like 2026-12. */
+export function monthName(key: string, style: 'long' | 'short' = 'long', withYear = true): string {
+  return new Intl.DateTimeFormat(undefined, { timeZone: 'UTC', month: style, year: withYear ? 'numeric' : undefined }).format(new Date(`${key}-15T12:00:00Z`))
+}

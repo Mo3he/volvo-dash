@@ -23,6 +23,7 @@ from . import sim
 from .clock import Clock, ManualClock, SimClock
 from .collector import Collector
 from .db import DB, DEFAULT_SETTINGS, SECRET_SETTINGS, get_settings, row_dict
+from .months import COMPARED, monthly, totals
 from .mqtt import MqttBridge
 from .periods import after_charge
 from . import raw
@@ -69,8 +70,9 @@ async def _start() -> asyncio.Task[None]:
             Path(str(path) + suffix).unlink(missing_ok=True)
         ctx.db = DB(path)
         days = int(os.environ.get("VOLVODASH_SIM_DAYS", "30"))
+        older = int(os.environ.get("VOLVODASH_SIM_HISTORY_DAYS", "400"))
         speed = float(os.environ.get("VOLVODASH_SIM_SPEED", "20"))
-        seed_clock = ManualClock(sim.default_start(days))
+        seed_clock = ManualClock(sim.default_start(days + older))
         car = sim.SimCar(seed_clock.t, mode=ctx.sim_mode)
         sim.connect(ctx.db, seed_clock)
         ctx.db.set("settings", {"vehicle_name": "EX40 (simulated)", "timezone": "Europe/Stockholm",
@@ -83,9 +85,12 @@ async def _start() -> asyncio.Task[None]:
         enricher = Enricher(ctx.db, sim.SimLookups())
         ctx.collector = Collector(ctx.db, ctx.client, seed_clock, enricher)
         ctx.collector.live = False
-        log.info("Simulating %d days of history...", days)
+        log.info("Simulating %d days of history...", days + older)
         end = time.time()
         with ctx.db.tx():
+            if older:
+                sim.backfill(ctx.db, car, sim.default_start(days))
+                seed_clock.t = car.t
             while seed_clock.t < end:
                 seed_clock.t += await ctx.collector.tick()
             while await enricher.run(seed_clock.t, limit=50):
@@ -514,55 +519,25 @@ async def stats(request: Request) -> dict[str, Any]:
         return buckets.setdefault(bucket(ts), {
             "distance_km": 0.0, "used_kwh": 0.0, "ac_kwh": 0.0, "dc_kwh": 0.0, "cost": 0.0})
 
-    measured_km = measured_kwh = 0.0
     bands: dict[int, list[float]] = {}
     for t in trip_rows:
         b = slot(t["started_at"])
         b["distance_km"] += t["distance_km"] or 0
         b["used_kwh"] += t["energy_kwh"] or 0
-        if t["energy_kwh"] is not None and t["distance_km"]:
-            measured_km += t["distance_km"]
-            measured_kwh += t["energy_kwh"]
-            if t["temp_c"] is not None:
-                band = bands.setdefault(int(t["temp_c"] // 5) * 5, [0.0, 0.0, 0])
-                band[0] += t["distance_km"]
-                band[1] += t["energy_kwh"]
-                band[2] += 1
+        if t["energy_kwh"] is not None and t["distance_km"] and t["temp_c"] is not None:
+            band = bands.setdefault(int(t["temp_c"] // 5) * 5, [0.0, 0.0, 0])
+            band[0] += t["distance_km"]
+            band[1] += t["energy_kwh"]
+            band[2] += 1
     for c in charge_rows:
         b = slot(c["started_at"])
         key = "dc_kwh" if c["charge_type"] == "DC" else "ac_kwh"
         b[key] += c["energy_billed_kwh"] or 0
         b["cost"] += c["cost"] or 0
 
-    distance = sum(t["distance_km"] or 0 for t in trip_rows)
-    charged = sum(c["energy_billed_kwh"] or 0 for c in charge_rows)
-    cost = sum(c["cost"] or 0 for c in charge_rows)
-    # Cost per 100 km is the price paid per kWh times the energy driving used per
-    # 100 km. Dividing charge costs by distance would count a charge before the
-    # distance it pays for has been driven.
-    priced = [c for c in charge_rows if c["cost"] is not None and c["energy_billed_kwh"]]
-    priced_kwh = sum(c["energy_billed_kwh"] for c in priced)
-    price = sum(c["cost"] for c in priced) / priced_kwh if priced_kwh else None
-    per_100 = measured_kwh / measured_km * 100 if measured_km >= 20 else None
     return {
         "bucket": unit,
-        "totals": {
-            "trips": len(trip_rows),
-            "distance_km": round(distance, 1),
-            "used_kwh": round(sum(t["energy_kwh"] or 0 for t in trip_rows), 1),
-            # Total energy over total distance: whole-percent SoC makes single trips
-            # jumpy, but the errors cancel over many.
-            "efficiency": round(measured_kwh / measured_km * 100, 1) if measured_km >= 20 else None,
-            "drive_seconds": sum(t["ended_at"] - t["started_at"] for t in trip_rows),
-            "charges": len(charge_rows),
-            "charged_kwh": round(charged, 1),
-            "dc_kwh": round(sum(c["energy_billed_kwh"] or 0 for c in charge_rows
-                                if c["charge_type"] == "DC"), 1),
-            "cost": round(cost, 2),
-            "unpriced_charges": sum(1 for c in charge_rows if c["cost"] is None),
-            "price_per_kwh": round(price, 2) if price is not None else None,
-            "cost_per_100km": round(price * per_100, 2) if price and per_100 else None,
-        },
+        "totals": totals(trip_rows, charge_rows),
         "series": [{"bucket": k, **{m: round(v, 2) for m, v in buckets[k].items()}}
                    for k in sorted(buckets)],
         "by_temperature": [
@@ -571,6 +546,16 @@ async def stats(request: Request) -> dict[str, Any]:
             for k, v in sorted(bands.items()) if v[0] >= 20
         ],
     }
+
+
+@app.get("/api/months", dependencies=[Depends(user)])
+async def months() -> list[dict[str, Any]]:
+    return monthly(
+        ctx.db,
+        ctx.db.q("SELECT * FROM trips WHERE ended_at IS NOT NULL"),
+        [_charge_view(r, with_after=False)
+         for r in ctx.db.q("SELECT * FROM charges WHERE ended_at IS NOT NULL")],
+        _tz(), ctx.clock.now())
 
 
 def _csv(rows: list[dict[str, Any]], columns: list[str], name: str) -> Response:
@@ -602,6 +587,20 @@ async def export_charges(request: Request) -> Response:
         "started_at", "ended_at", "charge_type", "soc_start", "soc_end", "energy_billed_kwh",
         "energy_metered_kwh", "energy_soc_kwh", "energy_source", "max_power_kw", "avg_power_kw",
         "place_name", "price_per_kwh", "cost", "odometer_km", "note"], "charges.csv")
+
+
+@app.get("/api/export/months.csv", dependencies=[Depends(user)])
+async def export_months() -> Response:
+    columns = [
+        "month", "to_date", "trips", "distance_km", "drive_seconds", "used_kwh", "efficiency",
+        "charges", "ac_kwh", "dc_kwh", "charged_kwh", "cost", "unpriced_charges",
+        "cost_per_100km", "odo_start", "odo_end", "temp_c"]
+    comparisons = ("vs_previous", "vs_last_year")
+    rows = [
+        r | {f"{k}_{vs}": (r[vs] or {}).get(k) for vs in comparisons for k in COMPARED}
+        for r in await months()
+    ]
+    return _csv(rows, columns + [f"{k}_{vs}" for vs in comparisons for k in COMPARED], "months.csv")
 
 
 # -- actions ---------------------------------------------------------------

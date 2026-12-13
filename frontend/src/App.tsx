@@ -3,6 +3,7 @@ import { api, useLive, type Status } from './api'
 import { Icon, type IconName, Link, ThemeSwitch, useAction, usePath } from './components'
 import { configure, day, now } from './format'
 import { Charging } from './pages/Charging'
+import { Monthly } from './pages/Monthly'
 import { Overview } from './pages/Overview'
 import { Settings } from './pages/Settings'
 import { Stats } from './pages/Stats'
@@ -49,6 +50,7 @@ function Shell() {
     path === '/trips' ? <Trips /> :
     path === '/charging' ? <Charging /> :
     path === '/stats' ? <Stats /> :
+    path === '/stats/monthly' ? <Monthly /> :
     path === '/settings' ? <Settings status={status} /> :
     <Overview status={status} />
 
@@ -59,7 +61,7 @@ function Shell() {
           <span className="brand"><span className="logo"><Icon name="bolt" /></span>{title}</span>
           <nav className="tabs">
             {TABS.map(([to, label, icon]) => (
-              <Link key={to} to={to} className={path === to ? 'on' : ''}><Icon name={icon} />{label}</Link>
+              <Link key={to} to={to} className={path === to || (to !== '/' && path.startsWith(`${to}/`)) ? 'on' : ''}><Icon name={icon} />{label}</Link>
             ))}
           </nav>
           <ThemeSwitch />
