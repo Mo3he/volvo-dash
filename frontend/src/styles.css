@@ -271,8 +271,8 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 }
 @media (max-width: 900px) {
   .hero { grid-template-columns: auto minmax(0, 1fr); }
-  .hero-car { grid-column: 1 / -1; grid-row: 1; min-height: 0; }
-  .hero-car img { max-width: 380px; }
+  /* Volvo's picture can be a close view, cut off at two edges: odd above the ring. */
+  .hero-car { display: none; }
 }
 @media (max-width: 520px) {
   .hero { grid-template-columns: 1fr; justify-items: center; padding: 18px; gap: 18px; }
