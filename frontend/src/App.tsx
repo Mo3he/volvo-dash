@@ -1,7 +1,7 @@
-import { type FormEvent, useEffect, useState } from 'react'
+import { type FormEvent, useEffect, useMemo, useState } from 'react'
 import { api, useLive, type Status } from './api'
 import { Icon, type IconName, Link, ThemeSwitch, useAction, usePath } from './components'
-import { configure, day, now } from './format'
+import { ago, configure, day, now } from './format'
 import { Charging } from './pages/Charging'
 import { Monthly } from './pages/Monthly'
 import { Overview } from './pages/Overview'
@@ -17,6 +17,8 @@ const TABS: [string, string, IconName][] = [
   ['/settings', 'Settings', 'sliders'],
 ]
 
+const UNREACHABLE = <strong>Cannot reach the dashboard server.</strong>
+
 interface Session {
   setup_needed: boolean
   signed_in: boolean
@@ -25,7 +27,8 @@ interface Session {
 
 export function App() {
   const [session, setSession] = useState<Session | null>(null)
-  const load = () => api<Session>('/session').then(setSession)
+  const [down, setDown] = useState(false)
+  const load = () => api<Session>('/session').then((s) => { setSession(s); setDown(false) }, () => setDown(true))
 
   useEffect(() => {
     load()
@@ -33,16 +36,29 @@ export function App() {
     return () => window.removeEventListener('signed-out', load)
   }, [])
 
-  if (!session) return null
+  useEffect(() => {
+    if (!down || session) return
+    const timer = setInterval(load, 5000)
+    return () => clearInterval(timer)
+  }, [down, session])
+
+  if (!session) return down ? <main><div className="banner bad"><span className="grow">{UNREACHABLE} Trying again every few seconds.</span></div></main> : null
   if (session.setup_needed || !session.signed_in) return <Login setup={session.setup_needed} onDone={load} />
   return <Shell />
 }
 
 function Shell() {
   const path = usePath()
-  const { data: status } = useLive<Status>('/status')
-  if (!status) return null
-  configure(status.settings, status.now)
+  const { data: status, error } = useLive<Status>('/status')
+  // Only when a new status arrives: the clock must keep running on an old one.
+  useMemo(() => status && configure(status.settings, status.now), [status])
+  // Keeps "5 min ago" true while nothing new comes in.
+  const [, tick] = useState(0)
+  useEffect(() => {
+    const timer = setInterval(() => tick((n) => n + 1), 30_000)
+    return () => clearInterval(timer)
+  }, [])
+  if (!status) return error ? <main><div className="banner bad"><span className="grow">{UNREACHABLE}</span></div></main> : null
 
   const c = status.connection
   const title = status.settings.vehicle_name || status.vehicle.model || 'Volvo Dash'
@@ -68,6 +84,11 @@ function Shell() {
         </div>
       </header>
       <main>
+        {error && (
+          <div className="banner bad">
+            <span className="grow">{UNREACHABLE} This is what it last sent, {ago(status.now)}.</span>
+          </div>
+        )}
         {c.sim && (
           <div className="banner">
             <span className="dot warn" />

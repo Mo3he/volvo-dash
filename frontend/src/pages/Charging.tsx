@@ -47,7 +47,7 @@ export function Charging() {
                     {c.place_name || 'Unknown place'}{' '}
                     {c.charge_type && <span className={`pill ${c.charge_type.toLowerCase()}`}>{c.charge_type}</span>}
                   </span>
-                  <span className="right nums"><strong>{kwh(c.energy_billed_kwh)}</strong></span>
+                  <span className="right nums"><strong>{kwh(c.energy_billed_kwh)}</strong>{c.cost != null && <span className="soft small only-s">{money(c.cost)}</span>}</span>
                   <span className="right nums soft hide-s">{pct(c.soc_start)} → {pct(c.soc_end)}</span>
                   <span className="right nums soft hide-s" title="Driven after this charge">{c.after ? `${dist(c.after.distance_km, 0)}${c.after.ongoing ? ' so far' : ''}` : ''}</span>
                   <span className="right nums soft hide-s">{money(c.cost)}</span>

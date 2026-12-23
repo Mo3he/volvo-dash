@@ -28,13 +28,35 @@ export async function api<T = any>(path: string, method = 'GET', body?: unknown)
 // The server pushes a line whenever it has polled the car; views refetch on it.
 const listeners = new Set<() => void>()
 let source: EventSource | null = null
+let lost = false
+
+const refetch = () => listeners.forEach((l) => l())
+
+function connect() {
+  source = new EventSource('/api/stream')
+  source.onmessage = refetch
+  // Refetching shows at once that the server is gone, and catches up when it is back.
+  source.onerror = () => {
+    lost = true
+    refetch()
+    // After an error answer (from a proxy, say) the browser does not try again by itself.
+    const failed = source
+    if (failed?.readyState === EventSource.CLOSED) setTimeout(() => { if (source === failed) connect() }, 5000)
+  }
+  source.onopen = () => {
+    if (lost) refetch()
+    lost = false
+  }
+}
+
+// A phone stops the page while it is in the background: catch up on return.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refetch()
+})
 
 function subscribe(fn: () => void) {
   listeners.add(fn)
-  if (!source) {
-    source = new EventSource('/api/stream')
-    source.onmessage = () => listeners.forEach((l) => l())
-  }
+  if (!source) connect()
   return () => {
     listeners.delete(fn)
     if (!listeners.size) {

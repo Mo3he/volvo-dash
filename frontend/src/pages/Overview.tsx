@@ -34,6 +34,9 @@ export function Overview({ status: s }: { status: Status }) {
   const o = s.obs
   const c = s.connection
   const refresh = useAction()
+  // Volvo's picture server may refuse: then the card goes without, not with a broken picture.
+  const [badImage, setBadImage] = useState<string | null>(null)
+  const image = s.vehicle.image !== badImage ? s.vehicle.image : null
 
   if (!o || o.soc == null) {
     return (
@@ -68,7 +71,7 @@ export function Overview({ status: s }: { status: Status }) {
         </div>
       </div>
 
-      <div className={`card hero${s.vehicle.image ? '' : ' no-car'}`}>
+      <div className={`card hero${image ? '' : ' no-car'}`}>
         <BatteryRing soc={o.soc} target={o.target_soc}>
           <div className="pct nums">{Math.round(o.soc)}<small>%</small></div>
           <div className="range nums">{dist(o.range_km, 0)}</div>
@@ -100,9 +103,9 @@ export function Overview({ status: s }: { status: Status }) {
             </div>
           )}
         </div>
-        {s.vehicle.image && (
+        {image && (
           <div className="hero-car">
-            <img src={s.vehicle.image} alt={[s.vehicle.colour, s.vehicle.model].filter(Boolean).join(' ') || 'The car'} referrerPolicy="no-referrer" />
+            <img src={image} onError={() => setBadImage(image)} alt={[s.vehicle.colour, s.vehicle.model].filter(Boolean).join(' ') || 'The car'} referrerPolicy="no-referrer" />
           </div>
         )}
       </div>

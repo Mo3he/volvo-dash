@@ -133,6 +133,15 @@ main { max-width: 1160px; margin: 0 auto; padding: 24px 20px 72px; display: grid
 .page-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: space-between; }
 .page-head p { margin-top: 4px; }
 
+/* Tablets: the names alone, so that every tab fits. */
+@media (min-width: 641px) and (max-width: 900px) {
+  .topbar-inner { gap: 14px; }
+  .brand { overflow: hidden; text-overflow: ellipsis; }
+  .tabs { flex: none; }
+  .tabs a { padding: 7px 10px; }
+  .tabs a .icon { display: none; }
+}
+
 /* Phones: navigation moves to a bar along the bottom, within thumb reach. */
 @media (max-width: 640px) {
   .topbar-inner { height: 52px; padding: 0 16px; }
@@ -170,6 +179,7 @@ main { max-width: 1160px; margin: 0 auto; padding: 24px 20px 72px; display: grid
   .tile { padding: 14px; }
   .tile .value { font-size: 22px; }
   .tile .value small { font-size: 12px; }
+  .tiles > :last-child:nth-child(odd) { grid-column: 1 / -1; }
 }
 .tile {
   background: var(--surface); border: 1px solid var(--border); box-shadow: var(--shadow);
@@ -222,6 +232,8 @@ input[type="text"], input[type="password"], input[type="number"], input[type="da
   width: 100%; padding: 9px 12px; border-radius: 11px; border: 1px solid var(--border);
   background: var(--raised); color: var(--ink); font-size: 15px; font-weight: 400;
 }
+/* iPhones zoom the page in on any field with smaller text. */
+@media (max-width: 640px) { input, select, textarea { font-size: 16px !important; } }
 input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible, a:focus-visible {
   outline: 2px solid var(--accent); outline-offset: 1px;
 }
@@ -294,6 +306,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 @media (min-width: 641px) {
   .item-row.cols-4 { grid-template-columns: 36px 140px minmax(0, 1fr) repeat(4, minmax(64px, auto)); }
 }
+.item-row .only-s { display: none; }
 .item-row:hover { background: var(--wash); }
 .item-row[aria-expanded="true"] { background: var(--wash); }
 .item-row .when { white-space: nowrap; }
@@ -316,6 +329,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
   .item-row .badge { grid-row: span 2; }
   .item-row .when { grid-column: 2 / -1; grid-row: 1; font-size: 13px; }
   .item-row .hide-s { display: none; }
+  .item-row .only-s { display: block; }
   .item-body { padding: 8px 4px 18px; }
   .card { padding: 16px; }
 }
