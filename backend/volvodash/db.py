@@ -154,6 +154,45 @@ MIGRATIONS = [
     -- The end the car reported, kept so a hand-entered end can be undone.
     ALTER TABLE trips ADD COLUMN ended_car REAL;
     """,
+    """
+    -- Prices with a start date per place. The price so far becomes the first one.
+    CREATE TABLE place_prices (
+        id INTEGER PRIMARY KEY,
+        place_id INTEGER NOT NULL,
+        starts_at REAL NOT NULL,
+        price_per_kwh REAL,
+        UNIQUE (place_id, starts_at)
+    );
+    INSERT INTO place_prices (place_id, starts_at, price_per_kwh)
+        SELECT id, 0, price_per_kwh FROM places;
+    -- A saved place typed on a charge counts as that place.
+    UPDATE charges SET place_id = (SELECT p.id FROM places p WHERE p.name = charges.place_name)
+        WHERE place_id IS NULL AND place_name IN (SELECT p.name FROM places p);
+    -- Whether the price or place of a charge was typed in, so nothing replaces it.
+    -- For charges so far: anything the app would not have filled in itself.
+    ALTER TABLE charges ADD COLUMN price_manual INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE charges ADD COLUMN place_manual INTEGER NOT NULL DEFAULT 0;
+    UPDATE charges SET price_manual = 1 WHERE price_per_kwh IS NOT NULL AND price_per_kwh IS NOT
+        COALESCE((SELECT p.price_per_kwh FROM places p WHERE p.id = charges.place_id),
+                 (SELECT json_extract(m.value, '$.default_price_per_kwh') FROM meta m WHERE m.key = 'settings'));
+    UPDATE charges SET place_manual = 1 WHERE COALESCE(place_name, '') <> ''
+        AND (lat IS NULL OR place_name IS NOT (SELECT p.name FROM places p WHERE p.id = charges.place_id))
+        AND place_name NOT IN (SELECT g.name FROM geocache g WHERE g.name IS NOT NULL);
+    ALTER TABLE places DROP COLUMN price_per_kwh;
+
+    -- AUTOINCREMENT: the number of a deleted event is never given to a new one,
+    -- which MQTT relies on to know what it has sent.
+    CREATE TABLE events_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        type TEXT NOT NULL,
+        detail TEXT
+    );
+    INSERT INTO events_new SELECT id, ts, type, detail FROM events;
+    DROP TABLE events;
+    ALTER TABLE events_new RENAME TO events;
+    CREATE INDEX events_ts ON events (ts);
+    """,
 ]
 
 
@@ -175,8 +214,24 @@ class DB:
 
     def _migrate(self) -> None:
         version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+        if 0 < version < len(MIGRATIONS) and self.path != ":memory:":
+            self._copy_before_update(version)
         for i, script in enumerate(MIGRATIONS[version:], start=version + 1):
             self.conn.executescript(f"BEGIN;\n{script}\nPRAGMA user_version={i};\nCOMMIT;")
+
+    def _copy_before_update(self, version: int) -> None:
+        """Keep the database as it was, to go back to the previous release with."""
+        folder = Path(self.path).parent / "backups"
+        copy = folder / f"{Path(self.path).stem}-before-update-from-{version}.db"
+        if copy.exists():
+            return
+        folder.mkdir(parents=True, exist_ok=True)
+        # Under another name until it is complete, so a half copy is never taken for a good one.
+        part = copy.with_suffix(".part")
+        part.unlink(missing_ok=True)
+        self.conn.execute("VACUUM INTO ?", (str(part),))
+        part.chmod(0o600)
+        part.rename(copy)
 
     def q(self, sql: str, *args: Any) -> list[sqlite3.Row]:
         return self.conn.execute(sql, args).fetchall()

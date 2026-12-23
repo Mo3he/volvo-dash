@@ -320,7 +320,10 @@ class Collector:
             # A coming expiry goes to whoever wants to hear about an expired one.
             kind = "needs_reauth" if e["type"] == "sign_in_expiring" else e["type"]
             if kind in settings["webhook_events"]:
-                await send_webhook(url, *describe(e, settings))
+                try:
+                    await send_webhook(url, *describe(e, settings))
+                except Exception:  # a message must never cost a reading
+                    log.exception("Could not send a notification")
 
     # -- loop --------------------------------------------------------------
 

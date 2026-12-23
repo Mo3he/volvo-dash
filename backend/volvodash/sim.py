@@ -23,7 +23,8 @@ from typing import Any, Callable
 import httpx
 
 from .clock import Clock
-from .db import DEFAULT_SETTINGS, get_settings
+from .db import DEFAULT_SETTINGS
+from .prices import charge_price
 
 VIN = "YV1SIMULATED00001"
 CAPACITY_KWH = 79.0
@@ -491,7 +492,6 @@ def backfill(db: Any, car: SimCar, until: float) -> None:
     a Rebuild drops them.
     """
     home = db.one("SELECT * FROM places WHERE name = 'Home'")
-    default_price = get_settings(db)["default_price_per_kwh"]
     odo = car.odo
 
     def reading(ts: float) -> None:
@@ -546,7 +546,7 @@ def backfill(db: Any, car: SimCar, until: float) -> None:
                 "lat": lat, "lon": lon, "odometer_km": int(odo),
                 "place_id": place["id"] if place else None,
                 "place_name": place["name"] if place else name,
-                "price_per_kwh": place["price_per_kwh"] if place else default_price,
+                "price_per_kwh": charge_price(db, place["id"] if place else None, e["start"]),
             })
 
 

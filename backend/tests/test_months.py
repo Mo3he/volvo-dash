@@ -13,6 +13,7 @@ from volvodash import app as webapp
 from volvodash import sim
 from volvodash.clock import ManualClock
 from volvodash.db import DB
+from volvodash.prices import add_place
 
 TZ = ZoneInfo("Europe/Stockholm")
 
@@ -165,8 +166,7 @@ def test_simulator_backfill_gives_a_year_and_more(app):
     start = at(2025, 10, 1, 5)
     until = at(2026, 12, 1, 5)
     car = sim.SimCar(start, mode="ex40")
-    app.db.insert("places", {"name": "Home", "lat": sim.SPOTS["home"][1], "lon": sim.SPOTS["home"][2],
-                             "radius_m": 150, "price_per_kwh": 0.14})
+    add_place(app.db, "Home", *sim.SPOTS["home"][1:], price=0.14)
     sim.backfill(app.db, car, until)
     m = app.months()
     full = [v for k, v in m.items() if "2025-10" <= k <= "2026-11"]

@@ -14,6 +14,7 @@ import asyncio
 import json
 import logging
 import ssl
+import time
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
@@ -86,6 +87,12 @@ BUTTONS = [
 ]
 
 
+def _any_open(state: dict[str, Any], keys: tuple[str, ...]) -> bool | None:
+    """Whether one of them is open; None when the car says nothing about any."""
+    known = [state[k] for k in keys if state.get(k) not in (None, "UNSPECIFIED")]
+    return any(v in OPEN_STATES for v in known) if known else None
+
+
 def _iso(ts: float | None) -> str | None:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None
 
@@ -153,11 +160,11 @@ def state_payload(db: DB, collector: Collector) -> dict[str, Any]:
         "since_charge_battery_used": since["soc_used"] if since else 0,
         "full_charge_range": since["full_range_km"] if since else None,
         "api_calls_today": collector.client.calls_today(),
-        "plugged_in": o.connection == "CONNECTED",
-        "charging": o.charging_status == "CHARGING",
-        "unlocked": None if lock is None else lock != "LOCKED",
-        "door_open": any(state.get(k) in OPEN_STATES for k in DOORS),
-        "window_open": any(state.get(k) in OPEN_STATES for k in WINDOWS),
+        "plugged_in": None if o.connection is None else o.connection == "CONNECTED",
+        "charging": None if o.charging_status is None else o.charging_status == "CHARGING",
+        "unlocked": {"LOCKED": False, "UNLOCKED": True}.get(lock),
+        "door_open": _any_open(state, DOORS),
+        "window_open": _any_open(state, WINDOWS),
         "driving": bool(d["trip"]),
         "warning": bool(warnings),
         "warnings": warnings,
@@ -218,7 +225,8 @@ def discovery(db: DB, prefix: str, discovery_prefix: str) -> dict[str, dict[str,
         cfg = {
             **common, "name": label, "unique_id": f"{dev}_{key}",
             "object_id": f"{dev}_{key}", "state_topic": f"{base}/state",
-            "value_template": f"{{{{ 'ON' if value_json.{key} else 'OFF' }}}}",
+            # Home Assistant shows "None" as unknown.
+            "value_template": f"{{{{ 'None' if value_json.{key} is none else 'ON' if value_json.{key} else 'OFF' }}}}",
         }
         if dclass:
             cfg["device_class"] = dclass
@@ -257,9 +265,14 @@ class MqttBridge:
         self.run_command = run_command
         self.status: dict[str, Any] = {"state": "off", "error": None, "since": None}
         self._changed = asyncio.Event()
+        self._seen = 0  # the last event sent
 
     def reconfigure(self) -> None:
         self._changed.set()
+
+    def skip_events(self) -> None:
+        """Only events from now on are news."""
+        self._seen = self.db.one("SELECT MAX(id) m FROM events")["m"] or 0
 
     def _config(self) -> dict[str, Any]:
         s = get_settings(self.db)
@@ -278,13 +291,18 @@ class MqttBridge:
                                 "Waiting for a car to be connected."), "since": None}
                 await self._changed.wait()
                 continue
+            started = time.monotonic()
             try:
                 await self._session(cfg, dev)
                 backoff = 5
-            except aiomqtt.MqttError as e:
-                self.status = {"state": "error", "error": str(e), "since": datetime.now(timezone.utc).isoformat()}
+            except Exception as e:  # whatever it is, the bridge must come back
+                if time.monotonic() - started > 60:
+                    backoff = 5  # it worked for a while: this is a new problem
+                self.status = {"state": "error", "error": str(e) or type(e).__name__,
+                               "since": datetime.now(timezone.utc).isoformat()}
                 self.collector.broadcast()
-                log.warning("MQTT: %s; retrying in %ss", e, backoff)
+                log.warning("MQTT: %s; retrying in %ss", e, backoff,
+                            exc_info=not isinstance(e, aiomqtt.MqttError))
                 try:
                     await asyncio.wait_for(self._changed.wait(), timeout=backoff)
                 except asyncio.TimeoutError:
@@ -327,39 +345,47 @@ class MqttBridge:
                         last[topic] = text
 
             async def publish_events() -> None:
-                seen = self.db.one("SELECT MAX(id) m FROM events")["m"] or 0
                 while True:
                     await updates.get()
                     await publish_state()
-                    for e in self.db.q("SELECT * FROM events WHERE id > ? ORDER BY id", seen):
-                        seen = e["id"]
+                    for e in self.db.q("SELECT * FROM events WHERE id > ? ORDER BY id", self._seen):
+                        self._seen = e["id"]
                         await client.publish(f"{base}/event", json.dumps(
                             {"type": e["type"], "at": _iso(e["ts"]), **json.loads(e["detail"] or "{}")}), qos=1)
 
             async def listen() -> None:
                 async for message in client.messages:
                     topic = str(message.topic)
-                    payload = message.payload.decode() if isinstance(message.payload, bytes) else str(message.payload)
+                    payload = message.payload.decode(errors="replace") if isinstance(message.payload, bytes) else str(message.payload)
                     if topic.endswith("/status") and payload == "online":
                         for t, p in discovery(self.db, prefix, cfg["mqtt_discovery_prefix"]).items():
                             await client.publish(t, json.dumps(p), qos=1, retain=True)
                         await publish_state(force=True)
+                    elif topic == f"{base}/command" and message.retain:
+                        # Stored on the broker, so not something anybody asked for now.
+                        log.warning("MQTT: ignoring a retained command")
                     elif topic == f"{base}/command":
                         await self._command(payload.strip())
 
+            tasks: list[asyncio.Future[Any]] = []
             try:
+                self.skip_events()
                 await publish_state(force=True)
                 tasks = [asyncio.ensure_future(c) for c in (publish_events(), listen(), self._changed.wait())]
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in pending:
-                    t.cancel()
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for t in done:
                     if t.exception():
                         raise t.exception()  # type: ignore[misc]
-                # Settings changed: say goodbye cleanly before reconnecting.
-                await client.publish(f"{base}/status", "offline", qos=1, retain=True)
             finally:
                 self.collector.listeners.discard(updates)
+                for t in tasks:
+                    t.cancel()
+                # Settings changed or the app stops: a clean goodbye sends no last will.
+                try:
+                    await asyncio.wait_for(
+                        client.publish(f"{base}/status", "offline", qos=1, retain=True), 2)
+                except (aiomqtt.MqttError, TimeoutError):
+                    pass
 
     async def _command(self, name: str) -> None:
         if name not in COMMANDS:

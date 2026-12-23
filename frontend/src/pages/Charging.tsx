@@ -160,7 +160,7 @@ function ChargeEdit({ c, onSaved }: { c: Charge; onSaved: () => void }) {
       }}
     >
       <label className="field">Place<input type="text" value={form.place_name} onChange={set('place_name')} /></label>
-      <label className="field">Price per kWh ({cur})<input type="number" step="any" min="0" value={form.price_per_kwh} onChange={set('price_per_kwh')} /></label>
+      <label className="field">Price per kWh ({cur})<input type="number" step="any" min="0" value={form.price_per_kwh} placeholder="From the place" onChange={set('price_per_kwh')} /></label>
       <label className="field">
         Total cost, if you know it ({cur})
         <input type="number" step="any" min="0" value={form.cost_override} placeholder={c.cost != null && c.cost_override == null ? String(c.cost) : ''} onChange={set('cost_override')} />
@@ -170,6 +170,9 @@ function ChargeEdit({ c, onSaved }: { c: Charge; onSaved: () => void }) {
         <input type="number" step="any" min="0" value={form.energy_override} placeholder={c.energy_kwh?.toString() ?? ''} onChange={set('energy_override')} />
       </label>
       <label className="field" style={{ gridColumn: '1 / -1' }}>Note<input type="text" value={form.note} onChange={set('note')} /></label>
+      <p className="hint" style={{ gridColumn: '1 / -1', margin: 0 }}>
+        A price or place you type here stays, also after a price change or a Rebuild. Empty the field to go back to the automatic one.
+      </p>
       <div className="row">
         <button className="btn" disabled={busy}>Save</button>
         {note}

@@ -8,8 +8,9 @@ import base64
 import hashlib
 import json
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
@@ -41,6 +42,8 @@ LOCATION = "/location/v1/vehicles"
 
 # Volvo allows 10,000 calls per day per API key.
 DAILY_LIMIT = 10_000
+# After a failed token refresh, leave Volvo ID alone this long.
+REFRESH_RETRY_S = 30
 
 # Every scope must also be ticked on the application in the developer portal.
 SCOPES = [
@@ -119,6 +122,7 @@ class VolvoClient:
         # once, and without this they would all refresh with the same token; the
         # first wins and Volvo rejects the rest as reuse.
         self._refresh_lock = asyncio.Lock()
+        self._refresh_failed: tuple[float, VolvoError] | None = None
         # Called with (method, endpoint, status, body) for every API answer; the
         # collector uses it to keep the raw log. Tokens never pass through here.
         self.recorder: Callable[[str, str, int, str], None] | None = None
@@ -211,12 +215,15 @@ class VolvoClient:
             )
         except httpx.HTTPError as e:
             raise VolvoError(f"Could not reach Volvo ID: {type(e).__name__}") from e
-        if r.status_code in (400, 401, 403):
-            # Volvo answers 400 for an expired or revoked refresh token.
+        if _sign_in_refused(r):
             raise VolvoAuthError(_error_text(r), r.status_code)
         if r.status_code >= 400:
-            raise VolvoError(_error_text(r), r.status_code)
-        body = r.json()
+            raise VolvoError(f"Volvo ID: {_error_text(r)}", r.status_code)
+        try:
+            body = r.json()
+            body["access_token"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise VolvoError("Volvo ID returned something that is not a token") from e
         refresh = body.get("refresh_token") or self.tokens.get("refresh_token")
         self.db.set("volvo_tokens", {
             "access_token": body["access_token"],
@@ -233,18 +240,34 @@ class VolvoClient:
         """When Volvo stops accepting the sign-in, if it says. Each refresh can move it."""
         return self.tokens.get("refresh_expires_at")
 
-    async def _access_token(self) -> str:
+    async def _access_token(self, refused: str | None = None) -> str:
+        """A token to call Volvo with. `refused` is one Volvo just turned down."""
         if not self.tokens.get("refresh_token"):
             raise VolvoAuthError("Not signed in to Volvo.")
         async with self._refresh_lock:
             # Read again under the lock: another request may have just refreshed.
             t = self.tokens
-            if t.get("expires_at", 0) - 30 < self.clock.now():
-                await self._token_request({
-                    "grant_type": "refresh_token", "refresh_token": t["refresh_token"],
-                })
+            if t.get("expires_at", 0) - 30 < self.clock.now() or t.get("access_token") == refused:
+                failed = self._refresh_failed
+                if failed and 0 <= self.clock.now() - failed[0] < REFRESH_RETRY_S:
+                    raise failed[1]  # the other requests of this poll need not ask again
+                try:
+                    await self._token_request({
+                        "grant_type": "refresh_token", "refresh_token": t["refresh_token"],
+                    })
+                except VolvoError as e:
+                    self._refresh_failed = (self.clock.now(), e)
+                    raise
+                self._refresh_failed = None
                 t = self.tokens
         return t["access_token"]
+
+    @asynccontextmanager
+    async def no_refresh(self) -> AsyncIterator[None]:
+        """Wait for a token refresh in progress and hold off new ones. Stopping in
+        the middle of one would lose the only refresh token that still works."""
+        async with self._refresh_lock:
+            yield
 
     def disconnect(self) -> None:
         for key in ("volvo_tokens", "volvo_vin", "volvo_vehicle", "volvo_oauth_pending",
@@ -262,6 +285,25 @@ class VolvoClient:
 
     async def _request(self, method: str, path: str) -> dict[str, Any]:
         token = await self._access_token()
+        r = await self._send(method, path, token)
+        if r.status_code == 401:
+            # Usually just this token. Only Volvo ID can say the sign-in itself is over.
+            r = await self._send(method, path, await self._access_token(refused=token))
+        if r.status_code == 404:
+            # Volvo answers 404 for data this car does not have.
+            return {}
+        if r.status_code == 403:
+            raise VolvoForbidden(_error_text(r), 403)
+        if r.status_code == 429:
+            raise VolvoRateLimited(_error_text(r), 429)
+        if r.status_code >= 400:
+            raise VolvoError(_error_text(r), r.status_code)
+        try:
+            return r.json()
+        except ValueError as e:
+            raise VolvoError("Volvo returned something that is not JSON") from e
+
+    async def _send(self, method: str, path: str, token: str) -> httpx.Response:
         self.db.x(
             "INSERT INTO api_usage (day, calls) VALUES (?, 1) "
             "ON CONFLICT (day) DO UPDATE SET calls = calls + 1",
@@ -279,21 +321,7 @@ class VolvoClient:
             raise VolvoError(f"Could not reach Volvo: {type(e).__name__}") from e
         if self.recorder:
             self.recorder(method, endpoint, r.status_code, r.text)
-        if r.status_code == 404:
-            # Volvo answers 404 for data this car does not have.
-            return {}
-        if r.status_code == 401:
-            raise VolvoAuthError(_error_text(r), 401)
-        if r.status_code == 403:
-            raise VolvoForbidden(_error_text(r), 403)
-        if r.status_code == 429:
-            raise VolvoRateLimited(_error_text(r), 429)
-        if r.status_code >= 400:
-            raise VolvoError(_error_text(r), r.status_code)
-        try:
-            return r.json()
-        except ValueError as e:
-            raise VolvoError("Volvo returned something that is not JSON") from e
+        return r
 
     async def _data(self, path: str) -> dict[str, Any]:
         return (await self._request("GET", path)).get("data") or {}
@@ -333,6 +361,17 @@ class VolvoClient:
             raise VolvoError(f"Unknown command {name}")
         body = await self._request("POST", f"{CONNECTED}/{self.vin}/commands/{name}")
         return body.get("data") or {}
+
+
+def _sign_in_refused(r: httpx.Response) -> bool:
+    """Whether Volvo ID says the sign-in or the application is no longer good. Any
+    other refusal (a blocked page, a fault on their side) can pass by itself."""
+    try:
+        body = r.json()
+    except ValueError:
+        return False
+    return r.status_code in (400, 401, 403) and isinstance(body, dict) and body.get("error") in (
+        "invalid_grant", "invalid_client", "unauthorized_client")
 
 
 def _error_text(r: httpx.Response) -> str:

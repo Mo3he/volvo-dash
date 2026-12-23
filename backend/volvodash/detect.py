@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, fields
 from typing import Any, Callable
 
 from .db import DB, get_settings
+from .prices import charge_price
 
 CLOCK_SKEW_S = 120
 # With no engine/availability signal, a trip ends after this long without movement.
@@ -89,6 +90,18 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lon2 - lon1) / 2) ** 2
     )
     return 6371000 * 2 * math.asin(math.sqrt(a))
+
+
+def place_for(db: DB, lat: float | None, lon: float | None) -> dict[str, Any] | None:
+    """The nearest saved place whose radius covers this position."""
+    if lat is None or lon is None:
+        return None
+    best, best_d = None, None
+    for p in db.q("SELECT * FROM places"):
+        d = haversine_m(lat, lon, p["lat"], p["lon"])
+        if d <= p["radius_m"] and (best_d is None or d < best_d):
+            best, best_d = dict(p), d
+    return best
 
 
 def integrate_power(samples: list[tuple[float, float | None]]) -> tuple[float, float]:
@@ -576,16 +589,13 @@ class Detector:
                 if prev and prev.soc is not None and o.soc is not None and prev.soc <= o.soc:
                     soc_start = prev.soc
                 lat, lon = self._position(o)
-                place = self._place_for(lat, lon)
+                place = place_for(self.db, lat, lon)
                 charge_id = self.db.insert("charges", {
                     "started_at": started, "soc_start": soc_start, "soc_end": o.soc,
                     "lat": lat, "lon": lon, "odometer_km": o.odometer_km,
                     "place_id": place["id"] if place else None,
                     "place_name": place["name"] if place else None,
-                    "price_per_kwh": (
-                        place["price_per_kwh"] if place and place["price_per_kwh"] is not None
-                        else get_settings(self.db)["default_price_per_kwh"]
-                    ),
+                    "price_per_kwh": charge_price(self.db, place["id"] if place else None, started),
                 })
                 # What to go back to should this turn out not to be a charge.
                 charge = {"id": charge_id, "last_sample": None, "before": last,
@@ -638,16 +648,6 @@ class Detector:
                 ended, "charge_ended", charge_id=charge["id"],
                 energy_kwh=row["energy_kwh"], soc=row["soc_end"],
             )
-
-    def _place_for(self, lat: float | None, lon: float | None) -> dict[str, Any] | None:
-        if lat is None or lon is None:
-            return None
-        best, best_d = None, None
-        for p in self.db.q("SELECT * FROM places"):
-            d = haversine_m(lat, lon, p["lat"], p["lon"])
-            if d <= p["radius_m"] and (best_d is None or d < best_d):
-                best, best_d = dict(p), d
-        return best
 
     def _finalize_charge(self, charge_id: int, closing: bool) -> dict[str, Any] | None:
         r = self.db.one("SELECT * FROM charges WHERE id = ?", charge_id)
@@ -718,12 +718,7 @@ def rebuild(db: DB, capacity_kwh: Callable[[], float | None]) -> dict[str, int]:
     keep_trips = [dict(r) for r in db.q(
         "SELECT * FROM trips WHERE note IS NOT NULL OR start_manual = 1 OR end_manual = 1 "
         "OR ended_override IS NOT NULL OR distance_override IS NOT NULL")]
-    keep_charges = [
-        dict(r) for r in db.q(
-            "SELECT * FROM charges WHERE note IS NOT NULL OR cost_override IS NOT NULL "
-            "OR energy_override IS NOT NULL"
-        )
-    ]
+    old_charges = [dict(r) for r in db.q("SELECT * FROM charges")]
     # Enrichment results are expensive to look up again, so keep them by time.
     places = {
         round(r["started_at"]): dict(r)
@@ -773,17 +768,32 @@ def rebuild(db: DB, capacity_kwh: Callable[[], float | None]) -> dict[str, int]:
                 db.update("trips", match, values | overrides)
                 if overrides:
                     detector.refinalize(match)
-        for old in keep_charges:
+        for old in old_charges:
             match = _overlapping(db, "charges", old)
             if match:
-                db.update("charges", match, {
-                    k: old[k] for k in ("note", "cost_override", "energy_override")
-                })
+                db.update("charges", match, _kept_on_charge(db, match, old))
 
     return {
         "trips": db.one("SELECT COUNT(*) c FROM trips")["c"],
         "charges": db.one("SELECT COUNT(*) c FROM charges")["c"],
     }
+
+
+def _kept_on_charge(db: DB, charge_id: int, old: dict[str, Any]) -> dict[str, Any]:
+    """What a rebuilt charge takes over from the one it replaces."""
+    new = db.one("SELECT started_at, place_id FROM charges WHERE id = ?", charge_id)
+    values = {k: old[k] for k in ("note", "cost_override", "energy_override") if old[k] is not None}
+    if old["place_manual"]:
+        values |= {k: old[k] for k in ("place_id", "place_name", "place_manual")}
+    place_id = values.get("place_id", new["place_id"])
+    if old["price_manual"]:
+        values |= {"price_per_kwh": old["price_per_kwh"], "price_manual": 1}
+    elif place_id is not None:
+        values["price_per_kwh"] = charge_price(db, place_id, new["started_at"])
+    elif old["price_per_kwh"] is not None:
+        # The price for everywhere else has no start date, so it may have changed since.
+        values["price_per_kwh"] = old["price_per_kwh"]
+    return values
 
 
 def _overlapping(db: DB, table: str, old: dict[str, Any]) -> int | None:

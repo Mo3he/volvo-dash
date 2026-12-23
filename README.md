@@ -83,6 +83,9 @@ example `VOLVODASH_TLS_HOSTS=192.168.1.20,volvo.home.example`) so the
 certificate names them. On first visit you choose a dashboard
 password. To update: `docker compose pull && docker compose up -d`.
 
+`latest` is the newest release. `edge` is built from every change on the main
+branch, for trying things out before a release.
+
 To build the image from this repository instead:
 
 ```sh
@@ -154,13 +157,22 @@ from that:
   charging sessions (`backend/volvodash/detect.py`).
 - **Rebuildable.** **Settings → Rebuild** re-derives readings, trips and
   charges from the raw log. When detection improves, or the app learns to
-  use a field it ignored before, old data improves too. Notes and costs you
-  entered are carried over. **Settings → Download raw log** exports it all.
+  use a field it ignored before, old data improves too. Notes, prices, places
+  and costs you entered are carried over. **Settings → Download raw log** exports it all.
 - **Backed up.** A copy of the database goes into `data/backups` daily (last
   14 kept) and before every Rebuild. They sit on the same disk, so copy that
   folder elsewhere if you want protection from losing the disk itself.
 - **Car time over poll time.** A trip's end is the moment the car says it
   stopped, not the moment the poller noticed.
+
+Each place keeps a list of prices with start dates, and a charge gets the price
+that was valid when it started. A price typed on a charge is never replaced.
+
+Before an update changes the database, a copy goes into `data/backups` as
+`volvodash-before-update-from-<number>.db`. To go back to the previous release,
+or to a daily copy, stop the container, put the copy in place of
+`data/volvodash.db`, delete `volvodash.db-wal` and `volvodash.db-shm`, and start
+the release you want.
 
 Charging energy is the car's reported power added up over the session when
 there are enough readings, otherwise battery-level rise times battery size.
@@ -227,6 +239,7 @@ backend/volvodash/
   sim.py        simulated car and fake Volvo API
   app.py        HTTP API and static files
   months.py     totals, and month by month
+  prices.py     prices per place, with start dates
   db.py         SQLite schema and migrations
 frontend/src/   React app (Vite, Recharts, Leaflet)
 ```

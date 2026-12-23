@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api, useLive, type Status } from '../api'
 import { PickMap, useAction } from '../components'
-import { ago, currencySymbol, dateTime, day, now } from '../format'
+import { ago, currencySymbol, dateTime, day, isoDay, longDay, now } from '../format'
 
 export function Settings({ status }: { status: Status }) {
   return (
@@ -369,22 +369,32 @@ function General({ capacity, mqtt }: { capacity: number | null; mqtt: Status['co
 
 // -- places ----------------------------------------------------------------------
 
-interface Place { id: number; name: string; lat: number; lon: number; radius_m: number; price_per_kwh: number | null }
+interface Place {
+  id: number; name: string; lat: number; lon: number; radius_m: number
+  /** Today's price. */
+  price_per_kwh: number | null
+  /** Newest first. The oldest covers everything before it too. */
+  prices: { id: number; starts_at: number; price_per_kwh: number | null }[]
+}
 
 function Places({ status }: { status: Status }) {
   const { data: places, reload } = useLive<Place[]>('/places')
-  const blank = { name: '', lat: '', lon: '', radius_m: '150', price_per_kwh: '' }
+  const blank = { name: '', lat: '', lon: '', radius_m: '150', price_per_kwh: '', price_from: '' }
   const [form, setForm] = useState<Record<string, string> & { id?: string }>(blank)
   const { busy, run, note } = useAction()
   const set = (k: string) => (e: { target: { value: string } }) => setForm({ ...form, [k]: e.target.value })
   const here = status.obs?.lat != null ? status.obs : null
   const cur = currencySymbol()
+  const editing = places?.find((p) => String(p.id) === form.id)
+  const newPrice = editing && form.price_per_kwh !== (editing.price_per_kwh?.toString() ?? '')
+  const amount = (price: number | null) => (price != null ? `${cur}${price}` : 'No price')
 
   return (
     <div className="card stack">
       <h2>Places and prices</h2>
       <p className="hint">
-        Name the places you charge, with what electricity costs there. Charging sessions inside the radius get the name and the price automatically, including past ones.
+        Name the places you charge, with what electricity costs there. Charging sessions inside the radius get the name and the price automatically.
+        A new place also covers past sessions. When a price changes, enter the new one with the date it starts: older sessions keep their cost.
       </p>
       {places && places.length > 0 && (
         <table className="plain">
@@ -396,7 +406,7 @@ function Places({ status }: { status: Status }) {
                 <td className="nums">{p.price_per_kwh != null ? `${cur}${p.price_per_kwh}` : '–'}</td>
                 <td className="nums">{p.radius_m} m</td>
                 <td className="right">
-                  <button className="btn plain" onClick={() => setForm({ id: String(p.id), name: p.name, lat: String(p.lat), lon: String(p.lon), radius_m: String(p.radius_m), price_per_kwh: p.price_per_kwh?.toString() ?? '' })}>Edit</button>
+                  <button className="btn plain" onClick={() => setForm({ id: String(p.id), name: p.name, lat: String(p.lat), lon: String(p.lon), radius_m: String(p.radius_m), price_per_kwh: p.price_per_kwh?.toString() ?? '', price_from: isoDay(now()) })}>Edit</button>
                   <button className="btn plain" onClick={() => { if (confirm(`Remove ${p.name}?`)) run(async () => { await api(`/places/${p.id}`, 'DELETE'); reload() }) }}>Remove</button>
                 </td>
               </tr>
@@ -427,7 +437,30 @@ function Places({ status }: { status: Status }) {
         <label className="field">Longitude<input type="number" step="any" value={form.lon} onChange={set('lon')} /></label>
         <label className="field">Radius (m)<input type="number" min="25" value={form.radius_m} onChange={set('radius_m')} /></label>
         <label className="field">Price per kWh ({cur})<input type="number" step="any" min="0" value={form.price_per_kwh} onChange={set('price_per_kwh')} /></label>
+        {newPrice && (
+          <label className="field">New price starts on<input type="date" value={form.price_from} onChange={set('price_from')} /></label>
+        )}
       </div>
+      {editing && editing.prices.length > 1 && (
+        <table className="plain">
+          <thead><tr><th>Prices at {editing.name}</th><th>From</th><th /></tr></thead>
+          <tbody>
+            {editing.prices.map((p) => (
+              <tr key={p.id}>
+                <td className="nums">{amount(p.price_per_kwh)}</td>
+                <td>{p.starts_at ? longDay(p.starts_at) : 'The start'}</td>
+                <td className="right">
+                  <button className="btn plain" disabled={busy} onClick={() => {
+                    if (confirm(`Remove the price ${amount(p.price_per_kwh)}? Sessions in that period get the price before it.`)) {
+                      run(async () => { await api(`/places/${editing.id}/prices/${p.id}`, 'DELETE'); setForm(blank); reload() })
+                    }
+                  }}>Remove</button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
       <div className="row">
         <button
           className="btn primary" disabled={busy || !form.name || !form.lat || !form.lon}

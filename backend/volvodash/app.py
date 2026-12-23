@@ -26,8 +26,8 @@ from .db import DB, DEFAULT_SETTINGS, SECRET_SETTINGS, get_settings, row_dict
 from .months import COMPARED, monthly, totals
 from .mqtt import MqttBridge
 from .periods import after_charge
-from . import raw
-from .detect import OBS_FIELDS, Obs, haversine_m
+from . import prices, raw
+from .detect import OBS_FIELDS, Obs, haversine_m, place_for
 from .enrich import Enricher, Lookups, send_webhook
 from .volvo import COMMANDS, DAILY_LIMIT, VolvoClient, VolvoError
 
@@ -56,7 +56,7 @@ ctx = Ctx()
 
 # -- startup ---------------------------------------------------------------
 
-async def _start() -> asyncio.Task[None]:
+async def _start() -> tuple[asyncio.Task[None], asyncio.Task[None]]:
     data = Path(os.environ.get("VOLVODASH_DATA", "data"))
     ctx.backups = None if os.environ.get("VOLVODASH_SIM") else data / "backups"
     ctx.sim_mode = os.environ.get("VOLVODASH_SIM") or None
@@ -77,9 +77,7 @@ async def _start() -> asyncio.Task[None]:
         sim.connect(ctx.db, seed_clock)
         ctx.db.set("settings", {"vehicle_name": "EX40 (simulated)", "timezone": "Europe/Stockholm",
                                 "default_price_per_kwh": 0.55})
-        ctx.db.insert("places", {"name": "Home", "lat": sim.SPOTS["home"][1],
-                                 "lon": sim.SPOTS["home"][2], "radius_m": 150,
-                                 "price_per_kwh": 0.14})
+        prices.add_place(ctx.db, "Home", *sim.SPOTS["home"][1:], price=0.14)
         ctx.clock = seed_clock
         ctx.client = VolvoClient(ctx.db, seed_clock, sim.transport(car, lambda: ctx.clock))
         enricher = Enricher(ctx.db, sim.SimLookups())
@@ -106,15 +104,21 @@ async def _start() -> asyncio.Task[None]:
         ctx.collector = Collector(ctx.db, ctx.client, ctx.clock, Enricher(ctx.db, Lookups()),
                                   backups=data / "backups")
     ctx.mqtt = MqttBridge(ctx.db, ctx.collector, _run_command)
-    asyncio.create_task(ctx.mqtt.run())
-    return asyncio.create_task(ctx.collector.run())
+    return asyncio.create_task(ctx.collector.run()), asyncio.create_task(ctx.mqtt.run())
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    task = await _start()
+    collector, mqtt = await _start()
     yield
-    task.cancel()
+    # Docker allows 10 seconds in all, and closing open pages takes the first two.
+    try:
+        async with asyncio.timeout(4), ctx.client.no_refresh():
+            collector.cancel()
+    except TimeoutError:
+        collector.cancel()
+    mqtt.cancel()  # says "offline" on its way out
+    await asyncio.wait({collector, mqtt}, timeout=3)
 
 
 # Every route handler below is `async def`, even those that never await. FastAPI
@@ -480,14 +484,35 @@ def _number(value: Any) -> float | None:
 @app.patch("/api/charges/{charge_id}", dependencies=[Depends(user)])
 async def edit_charge(charge_id: int, request: Request) -> dict[str, Any]:
     body = await request.json()
+    row = ctx.db.one("SELECT * FROM charges WHERE id = ?", charge_id)
+    if not row:
+        raise HTTPException(404, "No such charging session.")
     values: dict[str, Any] = {}
-    for key in ("price_per_kwh", "cost_override", "energy_override"):
+    for key in ("cost_override", "energy_override"):
         if key in body:
             values[key] = _number(body[key])
     if "note" in body:
         values["note"] = (body["note"] or "").strip() or None
-    if "place_name" in body:
-        values["place_name"] = (body["place_name"] or "").strip() or None
+    # The form sends every field, so only a changed one counts as typed. An
+    # emptied one goes back to what the app fills in by itself.
+    name = (body.get("place_name") or "").strip() or None
+    if "place_name" in body and name != (row["place_name"] or None):
+        typed = bool(name)
+        if typed:
+            place = ctx.db.one("SELECT id FROM places WHERE name = ? COLLATE NOCASE", name)
+        else:
+            place = place_for(ctx.db, row["lat"], row["lon"])
+            name = place["name"] if place else None
+        values |= {"place_name": name, "place_manual": int(typed)}
+        if place or not typed:
+            values["place_id"] = place["id"] if place else None
+    price = _number(body.get("price_per_kwh"))
+    if "price_per_kwh" in body and price != row["price_per_kwh"]:
+        values |= {"price_per_kwh": price, "price_manual": int(price is not None)}
+    place_id = values.get("place_id", row["place_id"])
+    if not values.get("price_manual", row["price_manual"]) and (
+            "price_manual" in values or place_id != row["place_id"]):
+        values["price_per_kwh"] = prices.charge_price(ctx.db, place_id, row["started_at"])
     ctx.db.update("charges", charge_id, values)
     return await charge(charge_id)
 
@@ -645,7 +670,8 @@ async def rebuild_all() -> dict[str, int]:
         cols = ", ".join(OBS_FIELDS)
         last = ctx.db.one(f"SELECT {cols} FROM observations ORDER BY t DESC, id DESC LIMIT 1")
         ctx.collector.obs = Obs(**dict(last)) if last else Obs()
-        ctx.collector.detector.s = ctx.db.get("detector_state")
+        ctx.collector.detector.s = ctx.db.get("detector_state") or ctx.collector.detector.s
+        ctx.mqtt.skip_events()  # the old ones, numbered again
     ctx.collector.broadcast()
     return counts
 
@@ -752,18 +778,20 @@ async def test_webhook() -> dict[str, bool]:
     url = get_settings(ctx.db)["webhook_url"]
     if not url:
         raise HTTPException(400, "Save a webhook URL first.")
-    await send_webhook(url, "Volvo Dash", "Test notification. If you can read this, it works.")
+    problem = await send_webhook(url, "Volvo Dash", "Test notification. If you can read this, it works.")
+    if problem:
+        raise HTTPException(502, f"The webhook did not accept the message: {problem}.")
     return {"ok": True}
 
 
-def _apply_place(place: dict[str, Any]) -> None:
-    """Label existing trips and charges that happened at this place."""
-    for c in ctx.db.q("SELECT id, lat, lon, price_per_kwh FROM charges WHERE lat IS NOT NULL"):
-        if haversine_m(c["lat"], c["lon"], place["lat"], place["lon"]) <= place["radius_m"]:
-            values = {"place_id": place["id"], "place_name": place["name"]}
-            if place["price_per_kwh"] is not None:
-                values["price_per_kwh"] = place["price_per_kwh"]
-            ctx.db.update("charges", c["id"], values)
+def _apply_place(place_id: int) -> None:
+    """Label existing trips and charges that happened at this place, and price the charges."""
+    place = ctx.db.one("SELECT * FROM places WHERE id = ?", place_id)
+    for c in ctx.db.q("SELECT id, lat, lon FROM charges WHERE lat IS NOT NULL AND place_manual = 0"):
+        nearest = place_for(ctx.db, c["lat"], c["lon"])
+        if nearest and nearest["id"] == place_id:
+            ctx.db.update("charges", c["id"], {"place_id": place_id, "place_name": place["name"]})
+    prices.reprice(ctx.db, place_id)
     for end in ("start", "end"):
         for t in ctx.db.q(f"SELECT id, {end}_lat lat, {end}_lon lon FROM trips WHERE {end}_lat IS NOT NULL"):
             if haversine_m(t["lat"], t["lon"], place["lat"], place["lon"]) <= place["radius_m"]:
@@ -776,34 +804,75 @@ def _place_values(body: dict[str, Any]) -> dict[str, Any]:
     if not name or lat is None or lon is None:
         raise HTTPException(400, "A place needs a name and a position.")
     return {"name": name, "lat": lat, "lon": lon,
-            "radius_m": max(_number(body.get("radius_m")) or 150, 25),
-            "price_per_kwh": _number(body.get("price_per_kwh"))}
+            "radius_m": max(_number(body.get("radius_m")) or 150, 25)}
+
+
+def _place_view(place_id: int) -> dict[str, Any]:
+    """A place with today's price and the list of prices, newest first."""
+    row = ctx.db.one("SELECT * FROM places WHERE id = ?", place_id)
+    if not row:
+        raise HTTPException(404, "No such place.")
+    return dict(row) | {
+        "price_per_kwh": prices.place_price(ctx.db, place_id, ctx.clock.now()),
+        "prices": [dict(p) for p in ctx.db.q(
+            "SELECT id, starts_at, price_per_kwh FROM place_prices WHERE place_id = ? "
+            "ORDER BY starts_at DESC", place_id)],
+    }
+
+
+def _day_start(day: str | None) -> float:
+    """Midnight, local time, at the start of a date like 2026-12-23 (default today)."""
+    tz = _tz()
+    try:
+        date = datetime.strptime(day, "%Y-%m-%d") if day else datetime.fromtimestamp(ctx.clock.now(), tz)
+    except ValueError:
+        raise HTTPException(400, "The start of a price must be a date.") from None
+    return datetime(date.year, date.month, date.day, tzinfo=tz).timestamp()
 
 
 @app.get("/api/places", dependencies=[Depends(user)])
 async def places() -> list[dict[str, Any]]:
-    return [dict(r) for r in ctx.db.q("SELECT * FROM places ORDER BY name")]
+    return [_place_view(r["id"]) for r in ctx.db.q("SELECT id FROM places ORDER BY name")]
 
 
 @app.post("/api/places", dependencies=[Depends(user)])
 async def add_place(request: Request) -> dict[str, Any]:
-    values = _place_values(await request.json())
-    values["id"] = ctx.db.insert("places", values)
-    _apply_place(values)
-    return values
+    body = await request.json()
+    values = _place_values(body)
+    place_id = prices.add_place(ctx.db, **values, price=_number(body.get("price_per_kwh")))
+    _apply_place(place_id)
+    return _place_view(place_id)
 
 
 @app.put("/api/places/{place_id}", dependencies=[Depends(user)])
 async def edit_place(place_id: int, request: Request) -> dict[str, Any]:
-    values = _place_values(await request.json())
+    """Change a place. A new price counts from `price_from` (a date, default today)."""
+    body = await request.json()
+    values = _place_values(body)
+    old = _place_view(place_id)
+    if "price_per_kwh" in body:
+        price, start = _number(body["price_per_kwh"]), _day_start(body.get("price_from"))
+        if price != prices.place_price(ctx.db, place_id, start):
+            prices.set_price(ctx.db, place_id, start, price)
     ctx.db.update("places", place_id, values)
-    _apply_place(values | {"id": place_id})
-    return values | {"id": place_id}
+    ctx.db.x("UPDATE charges SET place_name = ? WHERE place_id = ? AND place_name = ?",
+             values["name"], place_id, old["name"])
+    _apply_place(place_id)
+    return _place_view(place_id)
+
+
+@app.delete("/api/places/{place_id}/prices/{price_id}", dependencies=[Depends(user)])
+async def delete_price(place_id: int, price_id: int) -> dict[str, Any]:
+    if not prices.remove_price(ctx.db, place_id, price_id):
+        raise HTTPException(400, "A place keeps at least one price. Change it instead.")
+    prices.reprice(ctx.db, place_id)
+    return _place_view(place_id)
 
 
 @app.delete("/api/places/{place_id}", dependencies=[Depends(user)])
 async def delete_place(place_id: int) -> dict[str, bool]:
     ctx.db.x("DELETE FROM places WHERE id = ?", place_id)
+    ctx.db.x("DELETE FROM place_prices WHERE place_id = ?", place_id)
     ctx.db.x("UPDATE charges SET place_id = NULL WHERE place_id = ?", place_id)
     return {"ok": True}
 
@@ -968,4 +1037,6 @@ def main() -> None:
     cert = tls.files(Path(os.environ.get("VOLVODASH_DATA", "data")))
     uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8000")),
                 log_level="warning", proxy_headers=True,
+                # An open page keeps its update stream open; do not wait for it when stopping.
+                timeout_graceful_shutdown=2,
                 ssl_certfile=cert[0] if cert else None, ssl_keyfile=cert[1] if cert else None)

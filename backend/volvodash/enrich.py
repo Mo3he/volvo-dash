@@ -4,6 +4,7 @@ trips start and end (OpenStreetMap Nominatim) and the outside temperature
 which is why they sit behind one setting.
 """
 
+import base64
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -112,8 +113,10 @@ def describe(event: dict[str, Any], settings: dict[str, Any]) -> tuple[str, str]
     name = settings["vehicle_name"] or "Volvo"
     t = event["type"]
     if t == "trip_ended":
-        dist = event.get("distance_km") or 0
-        if settings["units"] == "mi":
+        dist = event.get("distance_km")
+        if dist is None:
+            text = "distance not reported yet"
+        elif settings["units"] == "mi":
             text = f"{dist / 1.609344:.1f} mi"
         else:
             text = f"{dist:.1f} km"
@@ -123,7 +126,7 @@ def describe(event: dict[str, Any], settings: dict[str, Any]) -> tuple[str, str]
     if t == "trip_started":
         return f"{name}: trip started", ""
     if t == "charge_started":
-        return f"{name}: charging started", f"at {event.get('soc', '?'):.0f}%"
+        return f"{name}: charging started", f"at {event['soc']:.0f}%" if event.get("soc") is not None else ""
     if t == "charge_ended":
         text = f"{event.get('soc') or 0:.0f}%"
         if event.get("energy_kwh"):
@@ -139,18 +142,30 @@ def describe(event: dict[str, Any], settings: dict[str, Any]) -> tuple[str, str]
     return f"{name}: {t.replace('_', ' ')}", ""
 
 
-async def send_webhook(url: str, title: str, message: str) -> None:
+def _header(text: str) -> str:
+    """Header values must be plain ASCII; ntfy decodes this form of anything else."""
+    text = " ".join(text.split())
+    return text if text.isascii() else f"=?UTF-8?B?{base64.b64encode(text.encode()).decode()}?="
+
+
+async def send_webhook(url: str, title: str, message: str) -> str | None:
+    """Returns what went wrong, or None. A failed message must never stop logging."""
     text = f"{title}. {message}" if message else title
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
     try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
         async with httpx.AsyncClient(timeout=10) as http:
             if (host == "discord.com" or host.endswith(".discord.com")) and parts.path.startswith("/api/webhooks/"):
-                await http.post(url, json={"content": text})
+                r = await http.post(url, json={"content": text})
             elif host == "hooks.slack.com":
-                await http.post(url, json={"text": text})
+                r = await http.post(url, json={"text": text})
             else:
                 # Plain text with a Title header is what ntfy expects; most others accept it.
-                await http.post(url, content=(message or title).encode(), headers={"Title": title})
-    except httpx.HTTPError as e:
-        log.warning("Webhook failed: %s", e)
+                r = await http.post(url, content=(message or title).encode(), headers={"Title": _header(title)})
+        problem = None if r.is_success else f"it answered {r.status_code}"
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as e:
+        problem = type(e).__name__
+    if problem:
+        # Not the address: it can hold a secret.
+        log.warning("Webhook failed: %s", problem)
+    return problem

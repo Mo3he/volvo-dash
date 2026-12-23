@@ -104,6 +104,15 @@ export function dayKey(ts: number): string {
   return fmt({ year: 'numeric', month: '2-digit', day: '2-digit' }).format(ts * 1000)
 }
 
+/** "2026-12-23", for a date input. */
+export function isoDay(ts: number): string {
+  return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(ts * 1000)
+}
+
+export function longDay(ts: number): string {
+  return fmt({ day: 'numeric', month: 'short', year: 'numeric' }).format(ts * 1000)
+}
+
 export function dateTime(ts: number | null | undefined): string {
   if (ts == null) return dash
   return fmt({ day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(ts * 1000)
