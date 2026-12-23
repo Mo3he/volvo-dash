@@ -9,6 +9,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -94,18 +95,32 @@ class Enricher:
                     values["temp_c"] = await self.lookups.temperature(
                         lat, lon, (r["started_at"] + r["ended_at"]) / 2
                     )
-                self.db.update("trips", r["id"], values)
+                # The user or a rebuild may have changed it during the lookup.
+                now_there = self.db.one("SELECT * FROM trips WHERE id = ?", r["id"])
+                where = ("started_at", "start_lat", "start_lon", "end_lat", "end_lon")
+                if now_there and all(now_there[k] == r[k] for k in where):
+                    self.db.update("trips", r["id"], {k: v for k, v in values.items() if now_there[k] is None})
                 done += 1
             for r in self.db.q(
                 "SELECT * FROM charges WHERE place_name IS NULL AND lat IS NOT NULL"
                 " ORDER BY started_at DESC LIMIT ?", limit,
             ):
                 name = await self._place(r["lat"], r["lon"]) or ""
-                self.db.update("charges", r["id"], {"place_name": name})
+                self.db.x("UPDATE charges SET place_name = ? WHERE id = ? AND started_at = ? "
+                          "AND place_name IS NULL AND lat = ? AND lon = ?",
+                          name, r["id"], r["started_at"], r["lat"], r["lon"])
                 done += 1
         except (httpx.HTTPError, ValueError, KeyError) as e:
             log.warning("Lookup failed: %s", e)
         return done
+
+
+def _local(ts: float, settings: dict[str, Any]) -> str:
+    try:
+        tz = ZoneInfo(settings["timezone"])
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = ZoneInfo("UTC")
+    return datetime.fromtimestamp(ts, tz).strftime("%d %b %H:%M")
 
 
 def describe(event: dict[str, Any], settings: dict[str, Any]) -> tuple[str, str]:
@@ -137,6 +152,21 @@ def describe(event: dict[str, Any], settings: dict[str, Any]) -> tuple[str, str]
         when = datetime.fromtimestamp(until).strftime("%d %b %Y") if until else "soon"
         return (f"{name}: Volvo sign-in runs out {when}",
                 "Sign in again in Settings before then to keep logging without a gap.")
+    if t == "no_data":
+        reason = f" ({event['reason']})" if event.get("reason") else ""
+        return (f"{name}: no data from Volvo",
+                f"Nothing has come in since {_local(event['since'], settings)}{reason}. Volvo Dash keeps trying.")
+    if t == "data_back":
+        return (f"{name}: data is coming in again",
+                f"Nothing was logged from {_local(event['since'], settings)} to {_local(event['ts'], settings)}.")
+    if t == "backup_failed":
+        return (f"{name}: the daily backup failed",
+                f"{event.get('error') or 'Unknown error'}. Logging continues. Check the free disk space.")
+    if t == "reset_meter":
+        km = event["km"]
+        shown = f"{km / 1.609344:.0f} mi" if settings["units"] == "mi" else f"{km:.0f} km"
+        return (f"{name}: reset the manual trip meter",
+                f"It is at {shown}. A reset in the car keeps the energy of each trip exact.")
     if t == "needs_reauth":
         return f"{name}: sign in to Volvo again", "Volvo Dash has stopped logging until you reconnect in Settings."
     return f"{name}: {t.replace('_', ' ')}", ""

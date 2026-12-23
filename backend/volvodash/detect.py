@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, fields
 from typing import Any, Callable
 
 from .db import DB, get_settings
-from .prices import charge_price
+from .prices import charge_price, place_price
 
 CLOCK_SKEW_S = 120
 # With no engine/availability signal, a trip ends after this long without movement.
@@ -135,6 +135,42 @@ def car_energy(r: Any, distance: float, capacity_kwh: float) -> float | None:
     if error > capacity_kwh / 100:
         return None
     return max(c1 * m1 - c0 * m0, 0) / 100
+
+
+def manual_meter_limit(capacity_kwh: float) -> float:
+    """The manual trip meter reading (km) from which `car_energy` gives up, at a
+    typical 20 kWh/100 km."""
+    return max(capacity_kwh * 10 - 20, 100)
+
+
+def set_charge_position(db: DB, charge: Any, lat: float | None, lon: float | None) -> None:
+    """Put a charge somewhere, with the place and price that go with it.
+    What the user typed on the charge stays."""
+    values: dict[str, Any] = {"lat": lat, "lon": lon}
+    if not charge["place_manual"]:
+        place = place_for(db, lat, lon)
+        place_id = place["id"] if place else None
+        # No name: the address lookup fills it in.
+        values |= {"place_id": place_id, "place_name": place["name"] if place else None}
+        if place_id != charge["place_id"] and not charge["price_manual"]:
+            started = charge["started_at"]
+            # Without a price of its own there, or before, the charge keeps the one
+            # it has: the price for everywhere else may have changed since.
+            if (place_price(db, place_id, started) is not None
+                    or place_price(db, charge["place_id"], started) is not None):
+                values["price_per_kwh"] = charge_price(db, place_id, started)
+    db.update("charges", charge["id"], values)
+
+
+def move_charges(db: DB, trip_id: int, old_lat: float | None, old_lon: float | None) -> None:
+    """After a trip's end was entered by hand: the charges made while parked there
+    follow, unless the car reported another position for them."""
+    trip = db.one("SELECT started_at, end_lat, end_lon FROM trips WHERE id = ?", trip_id)
+    following = db.one("SELECT MIN(started_at) t FROM trips WHERE started_at > ?", trip["started_at"])["t"]
+    for c in db.q("SELECT * FROM charges WHERE started_at > ? AND (? IS NULL OR started_at < ?)",
+                  trip["started_at"], following, following):
+        if c["lat"] is None or (c["lat"], c["lon"]) == (old_lat, old_lon):
+            set_charge_position(db, c, trip["end_lat"], trip["end_lon"])
 
 
 class Detector:
@@ -588,7 +624,7 @@ class Detector:
                 soc_start = o.soc
                 if prev and prev.soc is not None and o.soc is not None and prev.soc <= o.soc:
                     soc_start = prev.soc
-                lat, lon = self._position(o)
+                lat, lon = self._charge_position(o)
                 place = place_for(self.db, lat, lon)
                 charge_id = self.db.insert("charges", {
                     "started_at": started, "soc_start": soc_start, "soc_end": o.soc,
@@ -606,6 +642,7 @@ class Detector:
             if self.s["last_trip"]:
                 self.s["last_trip"]["charged"] = True
 
+        self._late_position(o)
         if not charge:
             return
 
@@ -648,6 +685,24 @@ class Detector:
                 ended, "charge_ended", charge_id=charge["id"],
                 energy_kwh=row["energy_kwh"], soc=row["soc_end"],
             )
+
+    def _charge_position(self, o: Obs) -> tuple[float | None, float | None]:
+        """Where a charge starts: the parking position entered by hand, else the car's."""
+        trip = self.db.one("SELECT * FROM trips ORDER BY started_at DESC LIMIT 1")
+        if trip and trip["end_manual"] and trip["odo_end"] in (None, o.odometer_km):
+            return trip["end_lat"], trip["end_lon"]
+        return self._position(o)
+
+    def _late_position(self, o: Obs) -> None:
+        """A charge can start before the car has reported where it is. The first
+        position while it is still parked there gives the charge its place and price."""
+        charge = self.s["charge"] or self.s["last_charge"]
+        lat, lon = self._position(o)
+        if not charge or lat is None or self.s["trip"]:
+            return
+        row = self.db.one("SELECT * FROM charges WHERE id = ?", charge["id"])
+        if row and row["lat"] is None and (self.s.get("moved_at") or 0) <= row["started_at"]:
+            set_charge_position(self.db, row, lat, lon)
 
     def _finalize_charge(self, charge_id: int, closing: bool) -> dict[str, Any] | None:
         r = self.db.one("SELECT * FROM charges WHERE id = ?", charge_id)
@@ -754,11 +809,14 @@ def rebuild(db: DB, capacity_kwh: Callable[[], float | None]) -> dict[str, int]:
                 if same("end"):
                     values["end_place"] = old["end_place"]
                 db.update("trips", r["id"], values)
+        parked = []
         for old in keep_trips:
             match = _overlapping(db, "trips", old)
             if match:
                 values = {"note": old["note"]} if old["note"] is not None else {}
-                new = db.one("SELECT start_lat, end_lat FROM trips WHERE id = ?", match)
+                new = db.one("SELECT start_lat, end_lat, end_lon FROM trips WHERE id = ?", match)
+                if old["end_manual"]:
+                    parked.append((match, new["end_lat"], new["end_lon"]))
                 # Positions entered by hand: an end always, a start unless the car
                 # has since reported one.
                 for end in ("start", "end"):
@@ -768,6 +826,8 @@ def rebuild(db: DB, capacity_kwh: Callable[[], float | None]) -> dict[str, int]:
                 db.update("trips", match, values | overrides)
                 if overrides:
                     detector.refinalize(match)
+        for trip_id, lat, lon in parked:
+            move_charges(db, trip_id, lat, lon)
         for old in old_charges:
             match = _overlapping(db, "charges", old)
             if match:
@@ -788,10 +848,11 @@ def _kept_on_charge(db: DB, charge_id: int, old: dict[str, Any]) -> dict[str, An
     place_id = values.get("place_id", new["place_id"])
     if old["price_manual"]:
         values |= {"price_per_kwh": old["price_per_kwh"], "price_manual": 1}
-    elif place_id is not None:
-        values["price_per_kwh"] = charge_price(db, place_id, new["started_at"])
+    elif (price := place_price(db, place_id, new["started_at"])) is not None:
+        values["price_per_kwh"] = price
     elif old["price_per_kwh"] is not None:
         # The price for everywhere else has no start date, so it may have changed since.
+        # Only a charge that never had a price gets today's.
         values["price_per_kwh"] = old["price_per_kwh"]
     return values
 

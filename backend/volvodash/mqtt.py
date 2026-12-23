@@ -30,10 +30,6 @@ log = logging.getLogger(__name__)
 # compromised broker should never be able to open the car.
 COMMANDS = ("lock", "climatization-start", "climatization-stop", "refresh")
 
-OPEN_STATES = ("OPEN", "AJAR")
-DOORS = ("frontLeftDoor", "frontRightDoor", "rearLeftDoor", "rearRightDoor", "hood", "tailgate")
-WINDOWS = ("frontLeftWindow", "frontRightWindow", "rearLeftWindow", "rearRightWindow", "sunroof")
-
 # key, name, unit, device_class, state_class, icon
 SENSORS: list[tuple[str, str, str | None, str | None, str | None, str | None]] = [
     ("battery_level", "Battery", "%", "battery", "measurement", None),
@@ -57,6 +53,7 @@ SENSORS: list[tuple[str, str, str | None, str | None, str | None, str | None]] =
     ("last_trip_end", "Last trip ended", None, "timestamp", None, None),
     ("last_charge_energy", "Last charge energy", "kWh", "energy", None, None),
     ("last_charge_cost", "Last charge cost", None, None, None, "mdi:cash"),
+    ("total_energy_charged", "Total energy charged", "kWh", "energy", "total_increasing", None),
     ("last_charge_end", "Last charge ended", None, "timestamp", None, None),
     ("since_charge_distance", "Distance since last charge", "km", "distance", None, "mdi:map-marker-distance"),
     ("since_charge_energy", "Energy since last charge", "kWh", "energy", None, None),
@@ -77,7 +74,16 @@ BINARY_SENSORS: list[tuple[str, str, str | None]] = [
     ("driving", "Driving", "moving"),
     ("warning", "Warning", "problem"),
     ("sign_in_needed", "Volvo sign-in needed", "problem"),
+    ("logging_problem", "Logging problem", "problem"),  # no data from Volvo, or no backup
+    ("trip_meter_reset_due", "Trip meter reset due", "problem"),
 ]
+
+OPEN_STATES = ("OPEN", "AJAR")
+DOORS = ("frontLeftDoor", "frontRightDoor", "rearLeftDoor", "rearRightDoor", "hood", "tailgate")
+WINDOWS = ("frontLeftWindow", "frontRightWindow", "rearLeftWindow", "rearRightWindow", "sunroof")
+
+# After a longer break without a connection the missed events are old news.
+MAX_EVENT_DELAY_S = 3600
 
 BUTTONS = [
     ("lock", "Lock"),
@@ -104,6 +110,28 @@ def _round(v: float | None, digits: int = 1) -> float | None:
 def device_id(db: DB) -> str | None:
     vin = db.get("volvo_vin", "")
     return f"volvodash_{vin[-6:].lower()}" if vin else None
+
+
+def _charged(db: DB) -> float:
+    return db.one("SELECT COALESCE(SUM(energy_kwh), 0) s FROM charges")["s"]
+
+
+def total_charged(db: DB) -> float:
+    """Every kWh charged since logging began, as a meter that never runs back: Home
+    Assistant would take a drop for a new meter and count everything again."""
+    now = _charged(db)
+    meter = db.get("charged_meter") or {"total": 0.0, "seen": 0.0}
+    if now > meter["seen"]:
+        meter = {"total": meter["total"] + now - meter["seen"], "seen": now}
+        db.set("charged_meter", meter)
+    return round(meter["total"], 2)
+
+
+def rebase_total_charged(db: DB) -> None:
+    """After a rebuild: charges worked out differently are not new energy."""
+    meter = db.get("charged_meter")
+    if meter:
+        db.set("charged_meter", meter | {"seen": _charged(db)})
 
 
 def state_payload(db: DB, collector: Collector) -> dict[str, Any]:
@@ -153,6 +181,7 @@ def state_payload(db: DB, collector: Collector) -> dict[str, Any]:
         "last_trip_end": _iso(trip["ended_at"]) if trip else None,
         "last_charge_energy": _round(last["energy_kwh"], 2) if last else None,
         "last_charge_cost": last_cost,
+        "total_energy_charged": total_charged(db),
         "last_charge_end": _iso(last["ended_at"]) if last else None,
         "since_charge_distance": since["distance_km"] if since else 0,
         "since_charge_energy": since["energy_kwh"] if since else 0,
@@ -169,6 +198,8 @@ def state_payload(db: DB, collector: Collector) -> dict[str, Any]:
         "warning": bool(warnings),
         "warnings": warnings,
         "sign_in_needed": bool(db.get("volvo_auth_error")),
+        "logging_problem": bool(db.get("no_data") or db.get("backup_failed")),
+        "trip_meter_reset_due": bool(db.get("meter_reminded")),
         "sign_in_valid_until": _iso(until) if (until := collector.client.sign_in_until()) else None,
     }
 
@@ -233,7 +264,7 @@ def discovery(db: DB, prefix: str, discovery_prefix: str) -> dict[str, dict[str,
         if key == "warning":
             cfg["json_attributes_topic"] = f"{base}/state"
             cfg["json_attributes_template"] = "{{ {'warnings': value_json.warnings} | tojson }}"
-        if key == "sign_in_needed":
+        if key in ("sign_in_needed", "logging_problem", "trip_meter_reset_due"):
             cfg["entity_category"] = "diagnostic"
         out[f"{discovery_prefix}/binary_sensor/{dev}/{key}/config"] = cfg
 
@@ -266,6 +297,8 @@ class MqttBridge:
         self.status: dict[str, Any] = {"state": "off", "error": None, "since": None}
         self._changed = asyncio.Event()
         self._seen = 0  # the last event sent
+        self._up = time.monotonic()  # when events could last be sent
+        self.skip_events()
 
     def reconfigure(self) -> None:
         self._changed.set()
@@ -344,14 +377,21 @@ class MqttBridge:
                         await client.publish(topic, text, qos=1, retain=True)
                         last[topic] = text
 
+            async def send_events() -> None:
+                # One at a time: a rebuild meanwhile numbers them all again.
+                while e := self.db.one("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT 1", self._seen):
+                    before = self._seen
+                    await client.publish(f"{base}/event", json.dumps(
+                        {"type": e["type"], "at": _iso(e["ts"]), **json.loads(e["detail"] or "{}")}), qos=1)
+                    if self._seen == before:
+                        self._seen = e["id"]
+
             async def publish_events() -> None:
+                await send_events()  # those from while there was no connection
                 while True:
                     await updates.get()
                     await publish_state()
-                    for e in self.db.q("SELECT * FROM events WHERE id > ? ORDER BY id", self._seen):
-                        self._seen = e["id"]
-                        await client.publish(f"{base}/event", json.dumps(
-                            {"type": e["type"], "at": _iso(e["ts"]), **json.loads(e["detail"] or "{}")}), qos=1)
+                    await send_events()
 
             async def listen() -> None:
                 async for message in client.messages:
@@ -368,8 +408,11 @@ class MqttBridge:
                         await self._command(payload.strip())
 
             tasks: list[asyncio.Future[Any]] = []
+            up = False
             try:
-                self.skip_events()
+                if time.monotonic() - self._up > MAX_EVENT_DELAY_S:
+                    self.skip_events()
+                up = True
                 await publish_state(force=True)
                 tasks = [asyncio.ensure_future(c) for c in (publish_events(), listen(), self._changed.wait())]
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -378,6 +421,8 @@ class MqttBridge:
                         raise t.exception()  # type: ignore[misc]
             finally:
                 self.collector.listeners.discard(updates)
+                if up:
+                    self._up = time.monotonic()
                 for t in tasks:
                     t.cancel()
                 # Settings changed or the app stops: a clean goodbye sends no last will.

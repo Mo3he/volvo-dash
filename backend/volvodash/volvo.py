@@ -271,7 +271,7 @@ class VolvoClient:
 
     def disconnect(self) -> None:
         for key in ("volvo_tokens", "volvo_vin", "volvo_vehicle", "volvo_oauth_pending",
-                    "volvo_consent_at", "volvo_auth_error", "volvo_capabilities"):
+                    "volvo_consent_at", "volvo_auth_error", "volvo_sign_in_failed", "volvo_capabilities"):
             self.db.delete(key)
 
     # -- requests ----------------------------------------------------------

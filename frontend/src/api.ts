@@ -189,7 +189,7 @@ export interface Month {
   odo_start: number | null
   odo_end: number | null
   temp_c: number | null
-  /** This month minus that one. Null when either has nothing logged. */
+  /** This month minus that one; for the month so far, minus the same days of it. Null when either has nothing logged. */
   vs_previous: MonthChange | null
   vs_last_year: MonthChange | null
 }
@@ -220,11 +220,16 @@ export interface Status {
     last_poll: number | null
     next_poll: number | null
     last_error: string | null
+    /** Set while nothing has come from Volvo for hours. */
+    no_data: { since: number; reason: string | null } | null
+    backup_failed: { at: number; error: string } | null
     paused: boolean
     mode: string
   }
   obs: Record<string, any> | null
   state: Record<string, { value: any; unit: string | null; ts: number | null; fetched_at: number }>
+  /** The manual trip meter has grown so high that trip energy gets less exact. */
+  reset_trip_meter: boolean
   trip: Trip | null
   charge: Charge | null
   last_trip: Trip | null

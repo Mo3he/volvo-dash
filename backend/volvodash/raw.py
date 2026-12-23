@@ -130,8 +130,14 @@ def backup(db: DB, directory: Path, label: str, keep: int = 14) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H%M%S")
     path = directory / f"volvodash-{label}-{stamp}.db"
-    db.conn.execute("VACUUM INTO ?", (str(path),))
-    path.chmod(0o600)
+    # Under another name until it is complete, so a half copy is never taken for a good one.
+    part = path.with_suffix(".part")
+    try:
+        db.conn.execute("VACUUM INTO ?", (str(part),))
+        part.chmod(0o600)
+        part.rename(path)
+    finally:
+        part.unlink(missing_ok=True)
     for old in sorted(directory.glob(f"volvodash-{label}-*.db"))[:-keep]:
         old.unlink()
     return path

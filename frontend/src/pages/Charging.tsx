@@ -28,7 +28,7 @@ export function Charging() {
         <Tile icon="bolt" label="Energy charged" value={e.value} unit={e.unit} sub={`${t?.charges ?? 0} sessions`} />
         <Tile
           icon="chart" label="Cost" value={money(t?.cost)}
-          sub={t?.unpriced_charges ? `${t.unpriced_charges} sessions have no price yet` : t?.cost_per_100km ? `${money(t.cost_per_100km)} per 100 km driven` : undefined}
+          sub={t?.unpriced_charges ? `${t.unpriced_charges} sessions have no price yet` : t?.cost_per_100km != null ? `${money(t.cost_per_100km)} per 100 km driven` : undefined}
         />
         <Tile icon="gauge" label="Fast charging" value={`${fast}%`} sub={`${kwh(t?.dc_kwh, 0)} on DC`} />
       </div>

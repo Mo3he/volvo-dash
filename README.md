@@ -29,12 +29,19 @@ Volvo ID. No reverse-engineered libraries.
 - **Monthly** (under Stats): one row per calendar month since logging began:
   trips, distance, driving time, energy used, consumption, energy charged (AC
   vs DC), sessions, cost, cost per 100 km, odometer and average outside
-  temperature, with the change from the month before and from a year earlier,
+  temperature, with the change from the month before and from a year earlier
+  (the month so far is compared with the same days of those months),
   a chart across months and CSV export. A trip or charge counts in the month it
   started in, in your timezone. Also as JSON at `/api/months` (metric units).
 - **Controls**: lock, start climate, stop climate.
 - **Notifications**: a webhook (ntfy, Discord, Slack) for trip and charging
-  events, and for when the Volvo sign-in lapses.
+  events; when logging has a problem (the Volvo sign-in lapses, nothing has come
+  from Volvo for 3 hours, the daily backup fails); and when the
+  manual trip meter needs a reset. Choose which in Settings. If the dashboard itself
+  is stopped it cannot send anything, but Home Assistant shows its entities as
+  unavailable.
+- **On your phone**: use "Add to Home Screen" in the browser to open it like an
+  app.
 
 What it deliberately does not do:
 
@@ -63,6 +70,10 @@ Topics, with `<id>` = `volvodash_` + the last six characters of the VIN:
 | `volvodash/<id>/command` | publish `lock`, `climatization-start`, `climatization-stop` or `refresh` |
 
 Unlock is deliberately not available over MQTT.
+
+For the Energy dashboard, add **Total energy charged** as an individual device.
+It counts what the car measured and only ever goes up; charging losses and
+energy you typed from a receipt are not in it.
 
 ## Run it
 
@@ -103,6 +114,13 @@ From source (Python 3.11+ and Node 20.19+ or 22.13+):
 To deploy a checkout to another machine over SSH, put `DEPLOY_HOST=user@host`
 in a `deploy.env` file (git-ignored) and run `./deploy.sh`. It copies the code
 and builds there; the data folder on that machine is never touched.
+
+The dashboard does not run as root. The container starts as root only to give
+the data folder to the user it then runs as: the owner of that folder, or user
+1000 if root owns it. Set `VOLVODASH_UID` and `VOLVODASH_GID` to choose another
+one, or `VOLVODASH_UID=0` to keep root (also the better choice with rootless
+Docker or Podman). If that user could not use the data folder, your own
+certificate or the port, it stays root and says so in the log.
 
 All data lives in one SQLite file, `data/volvodash.db`. Back that up and you
 have everything. It contains your API credentials and location history.
@@ -169,10 +187,16 @@ Each place keeps a list of prices with start dates, and a charge gets the price
 that was valid when it started. A price typed on a charge is never replaced.
 
 Before an update changes the database, a copy goes into `data/backups` as
-`volvodash-before-update-from-<number>.db`. To go back to the previous release,
-or to a daily copy, stop the container, put the copy in place of
-`data/volvodash.db`, delete `volvodash.db-wal` and `volvodash.db-shm`, and start
-the release you want.
+`volvodash-before-update-from-<number>-<date>.db`; the number is the database
+version. To go back to an older release, set its number as the image tag in
+`docker-compose.yml` (`ghcr.io/mo3he/volvo-dash:0.1.4`, without a `v`):
+
+- **From 0.1.5 to 0.1.4**: that is all. Both use the same database, so keep it.
+- **To 0.1.3 or older** (database version 5), or to restore a daily copy: stop
+  the container, put the copy in place of `data/volvodash.db`, delete
+  `volvodash.db-wal` and `volvodash.db-shm`, and start. Everything logged after
+  the copy was made is gone, so keep the newer file too. You probably have to
+  sign in to Volvo again, because each renewal of the sign-in works only once.
 
 Charging energy is the car's reported power added up over the session when
 there are enough readings, otherwise battery-level rise times battery size.
@@ -185,7 +209,8 @@ kWh even on a 1 km trip, and includes climate use. The average is rounded to
 0.1 kWh/100 km, so precision drops as the manual trip meter grows; past about
 800 km it is worse than battery percent (whole percent, about 0.8 kWh a step),
 and trips fall back to that and say so. **Reset the manual trip meter in the
-car now and then** to keep trip energy exact. A reset mid-trip also falls back
+car now and then** to keep trip energy exact; the dashboard reminds you at
+about 600 km (it depends on the battery size). A reset mid-trip also falls back
 for that one trip.
 
 ## How a real EX40 reports
@@ -215,6 +240,9 @@ cd backend && .venv/bin/pytest     # simulated car end to end, both reporting mo
 cd frontend && npm run dev         # hot reload on :5173, proxies /api to :8000
 ```
 
+The image installs the exact versions in `backend/requirements.txt`. After a
+change to `pyproject.toml`, run the command at the top of that file again.
+
 | Variable | Meaning |
 |---|---|
 | `VOLVODASH_DATA` | Data directory (default `./data`) |
@@ -226,6 +254,7 @@ cd frontend && npm run dev         # hot reload on :5173, proxies /api to :8000
 | `VOLVODASH_TLS_HOSTS` | Comma-separated addresses the dashboard's own certificate should cover |
 | `VOLVODASH_TLS_CERT`, `VOLVODASH_TLS_KEY` | A certificate and key of your own to serve instead |
 | `VOLVODASH_NO_AUTH` | `1` disables the dashboard password. Local use only |
+| `VOLVODASH_UID`, `VOLVODASH_GID` | The user the container runs as (default: the owner of the data folder) |
 | `PORT`, `HOST` | Where to listen (default `0.0.0.0:8000`) |
 
 Layout:
@@ -236,6 +265,8 @@ backend/volvodash/
   collector.py  adaptive polling
   detect.py     observations -> trips and charges, and rebuild
   enrich.py     addresses, temperature, webhooks
+  watch.py      messages: no data, trip meter
+  unroot.py     run as an ordinary user in the container
   sim.py        simulated car and fake Volvo API
   app.py        HTTP API and static files
   months.py     totals, and month by month

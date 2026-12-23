@@ -1,7 +1,7 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react'
 import { api, useLive, type Status } from './api'
 import { Icon, type IconName, Link, ThemeSwitch, useAction, usePath } from './components'
-import { ago, configure, day, now } from './format'
+import { ago, configure, dateTime, day, now } from './format'
 import { Charging } from './pages/Charging'
 import { Monthly } from './pages/Monthly'
 import { Overview } from './pages/Overview'
@@ -17,7 +17,7 @@ const TABS: [string, string, IconName][] = [
   ['/settings', 'Settings', 'sliders'],
 ]
 
-const UNREACHABLE = <strong>Cannot reach the dashboard server.</strong>
+const UNREACHABLE = <strong>Cannot get data from the dashboard server.</strong>
 
 interface Session {
   setup_needed: boolean
@@ -117,6 +117,20 @@ function Shell() {
               <strong>Volvo sign-in has expired.</strong> Logging is paused until you sign in again.
             </span>
             <Link to="/settings" className="btn primary">Sign in again</Link>
+          </div>
+        )}
+        {c.no_data && !c.auth_error && (
+          <div className="banner bad">
+            <span className="grow">
+              <strong>No data from Volvo since {dateTime(c.no_data.since)}.</strong> Volvo Dash keeps trying.{c.no_data.reason && ` Last problem: ${c.no_data.reason}.`}
+            </span>
+          </div>
+        )}
+        {c.backup_failed && (
+          <div className="banner warn">
+            <span className="grow">
+              <strong>The daily backup failed</strong> on {dateTime(c.backup_failed.at)}: {c.backup_failed.error}. Logging continues. Check the free disk space.
+            </span>
           </div>
         )}
         {page}

@@ -15,10 +15,11 @@ from typing import Any
 
 from .clock import Clock
 from .db import DB, get_settings
-from .detect import OBS_FIELDS, Detector, Obs
+from .detect import FALLBACK_CAPACITY_KWH, OBS_FIELDS, Detector, Obs
 from .enrich import Enricher, describe, send_webhook
 from .fold import field_value, fold
 from .raw import RawLog, backup
+from .watch import Watch
 from .volvo import (
     DAILY_LIMIT, VolvoAuthError, VolvoClient, VolvoError, VolvoForbidden,
     VolvoRateLimited, parse_ts,
@@ -53,6 +54,11 @@ DOORS_FAST_AFTER_TRIP_S = 600
 WAITING_INTERVAL_S = 120
 SOFT_BUDGET = 0.85
 HARD_BUDGET = 0.97
+BACKUP_RETRY_S = 3600
+# Messages that go to whoever wants to hear that logging stopped.
+LOGGING_PROBLEMS = ("sign_in_expiring", "no_data", "data_back", "backup_failed")
+
+
 class Collector:
     def __init__(self, db: DB, client: VolvoClient, clock: Clock,
                  enricher: Enricher | None = None, backups: Path | None = None) -> None:
@@ -66,6 +72,9 @@ class Collector:
         self.clock = clock
         self.enricher = enricher
         self.detector = Detector(db, self.capacity)
+        self.watch = Watch(db)
+        self._backup_after = 0.0
+        self._backup_told: str | None = None
         cols = ", ".join(OBS_FIELDS)
         last = db.one(f"SELECT {cols} FROM observations ORDER BY id DESC LIMIT 1")
         self.obs = Obs(**dict(last)) if last else Obs()
@@ -117,9 +126,11 @@ class Collector:
             self.db.delete("doors_fast_until")
         if not self.client.connected():
             self.status["mode"] = "disconnected"
+            self.watch.not_expected(now)
             return 30
         if self.db.get("volvo_auth_error"):
             self.status["mode"] = "needs_reauth"
+            self.watch.not_expected(now)
             return 300
 
         used = self.client.calls_today() / DAILY_LIMIT
@@ -144,6 +155,7 @@ class Collector:
 
         try:
             results = await self._fetch(wanted, now)
+            answered = any(results.values())
             obs = self._merge(results, now)
             # When the car starts or stops moving, grab trip meter, position and
             # lock state in the same poll so the trip's first and last readings line up.
@@ -170,7 +182,9 @@ class Collector:
             self.status["last_error"] = "Volvo is rate limiting us; backing off for 15 minutes."
             return 900
 
-        self.status["last_poll"] = now
+        if answered:
+            self.status["last_poll"] = now
+            await self._tell(self.watch.answered(now), settings)
         if not obs.same_data(self.obs):
             self.db.insert("observations", asdict(obs))
             events = self.detector.feed(obs)
@@ -183,6 +197,9 @@ class Collector:
         self.obs = obs
 
         d = self.detector.s
+        if not d["trip"]:
+            await self._tell(self.watch.trip_meter(
+                now, obs.trip_manual_km, self.capacity() or FALLBACK_CAPACITY_KWH), settings)
         active = bool(d["trip"]) or bool(d["charge"]) or now - self.last_change < ACTIVE_LINGER_S
         self.status["mode"] = (
             "driving" if d["trip"] else "charging" if d["charge"] else
@@ -283,17 +300,49 @@ class Collector:
             elif name == "commands" and answer:
                 self.db.set("volvo_commands", answer)
 
-    def _daily_backup(self) -> None:
-        if not self.backups:
+    async def _daily_backup(self) -> None:
+        now = self.clock.now()
+        if not self.backups or now < self._backup_after:
             return
-        day = datetime.fromtimestamp(self.clock.now(), timezone.utc).strftime("%Y-%m-%d")
+        day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
         if self.db.get("last_backup_day") == day:
             return
         try:
             backup(self.db, self.backups, "daily")
             self.db.set("last_backup_day", day)
-        except Exception:
+            self.db.delete("backup_failed")
+        except Exception as e:
             log.exception("Daily backup failed")
+            self._backup_after = now + BACKUP_RETRY_S
+            before = self.db.get("backup_failed")
+            told = before and datetime.fromtimestamp(before["at"], timezone.utc).strftime("%Y-%m-%d")
+            if day not in (self._backup_told, told):
+                self._backup_told = day
+                error = str(e) or type(e).__name__
+                # Send it first: on a full disk nothing can be recorded.
+                await self._notify([{"ts": now, "type": "backup_failed", "error": error}], get_settings(self.db))
+                self.db.set("backup_failed", {"at": now, "error": error})
+                self._record([{"ts": now, "type": "backup_failed", "error": error}])
+
+    async def _check_silence(self) -> None:
+        now, settings = self.clock.now(), get_settings(self.db)
+        if not self.client.connected() or self.db.get("volvo_auth_error"):
+            return
+        reason = "today's API allowance is used up" if self.status["paused"] else self.status["last_error"]
+        events = self.watch.check_silence(now, settings["idle_interval_s"], reason)
+        if events:
+            log.warning("No data from Volvo for hours: %s", reason)
+            await self._tell(events, settings)
+            self.broadcast()
+
+    def _record(self, events: list[dict[str, Any]]) -> None:
+        for e in events:
+            self.db.insert("events", {"ts": e["ts"], "type": e["type"], "detail": json.dumps(
+                {k: v for k, v in e.items() if k not in ("ts", "type")})})
+
+    async def _tell(self, events: list[dict[str, Any]], settings: dict[str, Any]) -> None:
+        self._record(events)
+        await self._notify(events, settings)
 
     async def _check_sign_in_expiry(self, now: float, settings: dict[str, Any]) -> None:
         """Warn once when the sign-in stops being extended and runs out soon.
@@ -304,7 +353,8 @@ class Collector:
         until = self.client.sign_in_until()
         soon = bool(until) and until - now < EXPIRY_WARNING_S
         warned = self.db.get("volvo_expiry_warned")
-        if soon and warned != until:
+        # Once, until a new sign-in: the date moves a little with every refresh.
+        if soon and not warned:
             self.db.set("volvo_expiry_warned", until)
             e = {"ts": now, "type": "sign_in_expiring", "detail": json.dumps({"until": until})}
             self.db.insert("events", e)
@@ -317,8 +367,7 @@ class Collector:
         if not (self.live and url):
             return
         for e in events:
-            # A coming expiry goes to whoever wants to hear about an expired one.
-            kind = "needs_reauth" if e["type"] == "sign_in_expiring" else e["type"]
+            kind = "needs_reauth" if e["type"] in LOGGING_PROBLEMS else e["type"]
             if kind in settings["webhook_events"]:
                 try:
                     await send_webhook(url, *describe(e, settings))
@@ -337,10 +386,16 @@ class Collector:
                 if self.enricher:
                     if await self.enricher.run(self.clock.now()):
                         self.broadcast()
-                self._daily_backup()
-            except Exception:
+            except Exception as e:
                 log.exception("Poll failed")
+                self.status["last_error"] = f"the poll failed: {type(e).__name__}"
                 delay = 120
+            # Also after a failed poll: that is when these matter.
+            for check in (self._check_silence, self._daily_backup):
+                try:
+                    await check()
+                except Exception:
+                    log.exception("Check failed")
             sleeper = asyncio.ensure_future(self.clock.sleep(delay))
             waker = asyncio.ensure_future(self._wake.wait())
             _, pending = await asyncio.wait({sleeper, waker}, return_when=asyncio.FIRST_COMPLETED)

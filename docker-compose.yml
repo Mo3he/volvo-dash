@@ -13,3 +13,6 @@ services:
       # or VOLVODASH_TLS=off for plain http behind a proxy that does https.
       VOLVODASH_TLS: ${VOLVODASH_TLS:-auto}
       VOLVODASH_TLS_HOSTS: ${VOLVODASH_TLS_HOSTS:-}
+      # The user it runs as; empty means the owner of ./data.
+      VOLVODASH_UID: ${VOLVODASH_UID:-}
+      VOLVODASH_GID: ${VOLVODASH_GID:-}

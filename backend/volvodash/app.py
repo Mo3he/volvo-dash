@@ -13,7 +13,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
-from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -24,10 +23,10 @@ from .clock import Clock, ManualClock, SimClock
 from .collector import Collector
 from .db import DB, DEFAULT_SETTINGS, SECRET_SETTINGS, get_settings, row_dict
 from .months import COMPARED, monthly, totals
-from .mqtt import MqttBridge
+from .mqtt import MqttBridge, rebase_total_charged
 from .periods import after_charge
 from . import prices, raw
-from .detect import OBS_FIELDS, Obs, haversine_m, place_for
+from .detect import OBS_FIELDS, Obs, haversine_m, move_charges, place_for
 from .enrich import Enricher, Lookups, send_webhook
 from .volvo import COMMANDS, DAILY_LIMIT, VolvoClient, VolvoError
 
@@ -305,6 +304,8 @@ async def status() -> dict[str, Any]:
             "commands": db.get("volvo_commands", []),
             "sim": ctx.sim_mode,
             "mqtt": ctx.mqtt.status,
+            "no_data": db.get("no_data"),
+            "backup_failed": db.get("backup_failed"),
             **c.status,
         },
         "obs": {k: getattr(c.obs, k) for k in OBS_FIELDS} if c.status["last_poll"] or c.obs.t else None,
@@ -313,6 +314,7 @@ async def status() -> dict[str, Any]:
                        "fetched_at": r["fetched_at"]}
             for r in db.q("SELECT * FROM state")
         },
+        "reset_trip_meter": bool(db.get("meter_reminded")),
         "trip": trip,
         "charge": _charge_view(charge) if charge else None,
         "last_trip": row_dict(last_trip),
@@ -450,8 +452,13 @@ def _set_trip_position(row: Any, end: str, loc: dict[str, Any] | None) -> None:
             "SELECT * FROM trips WHERE started_at < ? ORDER BY started_at DESC LIMIT 1", row["started_at"])
         which, here, there = "end", row["odo_start"], other and other["odo_end"]
     parked_between = other and (here is None or there is None or here == there)
-    if parked_between and (other[f"{which}_lat"] is None or other[f"{which}_manual"]):
+    follows = parked_between and (other[f"{which}_lat"] is None or other[f"{which}_manual"])
+    if follows:
         apply(other["id"], which)
+    if end == "end":
+        move_charges(ctx.db, row["id"], row["end_lat"], row["end_lon"])
+    elif follows:
+        move_charges(ctx.db, other["id"], other["end_lat"], other["end_lon"])
 
 
 @app.get("/api/charges", dependencies=[Depends(user)])
@@ -667,6 +674,7 @@ async def command(name: str) -> dict[str, Any]:
 async def rebuild_all() -> dict[str, int]:
     async with ctx.collector._lock:  # noqa: SLF001  (no poll may run mid-rebuild)
         counts = raw.rebuild_all(ctx.db, ctx.collector.capacity, ctx.backups)
+        rebase_total_charged(ctx.db)
         cols = ", ".join(OBS_FIELDS)
         last = ctx.db.one(f"SELECT {cols} FROM observations ORDER BY t DESC, id DESC LIMIT 1")
         ctx.collector.obs = Obs(**dict(last)) if last else Obs()
@@ -827,6 +835,8 @@ def _day_start(day: str | None) -> float:
         date = datetime.strptime(day, "%Y-%m-%d") if day else datetime.fromtimestamp(ctx.clock.now(), tz)
     except ValueError:
         raise HTTPException(400, "The start of a price must be a date.") from None
+    if date.year < 2000:  # "26" typed as the year
+        raise HTTPException(400, "Enter the year of the start date with four digits.")
     return datetime(date.year, date.month, date.day, tzinfo=tz).timestamp()
 
 
@@ -896,6 +906,7 @@ def _volvo_view(request: Request) -> dict[str, Any]:
         "scopes": ctx.client.scopes(),
         "consent_at": ctx.db.get("volvo_consent_at"),
         "auth_error": ctx.db.get("volvo_auth_error"),
+        "sign_in_failed": ctx.db.get("volvo_sign_in_failed"),
         "sign_in_until": ctx.client.sign_in_until(),
         "sim": ctx.sim_mode,
     }
@@ -925,10 +936,12 @@ async def volvo_credentials(request: Request) -> dict[str, Any]:
 async def volvo_authorize() -> dict[str, str]:
     if not ctx.client.configured():
         raise HTTPException(400, "Save the API key, client ID, client secret and redirect URI first.")
+    ctx.db.delete("volvo_sign_in_failed")
     return {"url": ctx.client.authorize_url()}
 
 
 async def _finish_sign_in() -> None:
+    ctx.db.delete("volvo_sign_in_failed")
     vins = await ctx.client.vehicles()
     ctx.db.set("volvo_vehicles", vins)
     if not vins:
@@ -963,16 +976,25 @@ async def volvo_callback(request: Request) -> RedirectResponse:
     # No dashboard session required: the unguessable `state` proves this redirect
     # belongs to a sign-in that a signed-in user started.
     q = request.query_params
+    pending = ctx.db.get("volvo_oauth_pending")
+    # Volvo may leave the state out of a refusal; then being signed in here has to do.
+    ours = bool(pending) and (
+        secrets.compare_digest(q["state"].encode(), pending["state"].encode()) if "state" in q else _signed_in(request))
+    if not ours:
+        # Anybody can call this address, so nothing it says is kept or shown.
+        return RedirectResponse("/settings?volvo=unknown")
     if "error" in q:
         message = ctx.client.refused_scopes(q["error"]) or q.get("error_description") or q["error"]
-        return RedirectResponse(f"/settings?volvo_error={quote(message)}")
+        ctx.db.set("volvo_sign_in_failed", message[:300])
+        return RedirectResponse("/settings")
     try:
         if "state" not in q or "code" not in q:
             raise VolvoError("Volvo did not send a code.")
         await ctx.client.exchange(q["code"], q["state"])
         await _finish_sign_in()
     except VolvoError as e:
-        return RedirectResponse(f"/settings?volvo_error={quote(str(e))}")
+        ctx.db.set("volvo_sign_in_failed", str(e)[:300])
+        return RedirectResponse("/settings")
     return RedirectResponse("/settings?volvo=connected")
 
 
@@ -1033,7 +1055,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
     from . import tls
+    from .unroot import drop_root
 
+    drop_root(Path(os.environ.get("VOLVODASH_DATA", "data")))
     cert = tls.files(Path(os.environ.get("VOLVODASH_DATA", "data")))
     uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"), port=int(os.environ.get("PORT", "8000")),
                 log_level="warning", proxy_headers=True,

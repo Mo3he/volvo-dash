@@ -142,6 +142,9 @@ def test_warns_once_before_a_hard_sign_in_limit(rig):
     warned = lambda: r.db.one("SELECT COUNT(*) c FROM events WHERE type = 'sign_in_expiring'")["c"]
 
     r.car.sign_in_deadline = r.clock.t + 20 * 86400
+    # A real clock has fractions, so the date Volvo gives differs a little every time.
+    now, polls = r.clock.now, iter(range(10**9))
+    r.clock.now = lambda: now() + next(polls) % 7 / 10
     r.run(5)
     assert warned() == 0 and r.client.sign_in_until() == pytest.approx(r.car.sign_in_deadline, abs=5)
     r.run(2)

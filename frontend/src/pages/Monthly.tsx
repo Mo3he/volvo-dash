@@ -79,7 +79,7 @@ export function Monthly() {
       <MonthTiles m={m} />
       <p className="hint">
         {empty && `Nothing logged in ${monthName(m.month)}${m.to_date ? ' yet' : ''}. `}
-        {m.to_date && 'Month to date: changes compare it with whole months. '}
+        {m.to_date && 'Month to date: changes compare it with the same days of the earlier month. '}
         {m.logged_from != null && `Logging started ${day(m.logged_from)}, so this is not a whole month. `}
       </p>
 

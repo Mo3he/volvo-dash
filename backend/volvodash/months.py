@@ -47,8 +47,29 @@ def totals(trips: list[Any], charges: list[dict[str, Any]]) -> dict[str, Any]:
         "cost": round(sum(c["cost"] or 0 for c in charges), 2),
         "unpriced_charges": sum(1 for c in charges if c["cost"] is None),
         "price_per_kwh": round(price, 2) if price is not None else None,
-        "cost_per_100km": round(price * per_100, 2) if price and per_100 else None,
+        "cost_per_100km": round(price * per_100, 2) if price is not None and per_100 is not None else None,
     }
+
+
+def _figures(trips: list[Any], charges: list[dict[str, Any]]) -> dict[str, Any]:
+    """`totals`, but with nothing measured or priced as unknown instead of zero."""
+    row = totals(trips, charges)
+    if trips and all(t["energy_kwh"] is None for t in trips):
+        row["used_kwh"] = None
+    if charges and row["unpriced_charges"] == len(charges):
+        row["cost"] = None
+    temps = [t["temp_c"] for t in trips if t["temp_c"] is not None]
+    row["temp_c"] = round(sum(temps) / len(temps), 1) if temps else None
+    return row
+
+
+def _same_point(month: date, now: datetime) -> float:
+    """The same day and time in another month, or its end when it is shorter."""
+    following = _next_month(month)
+    end = datetime(following.year, following.month, 1, tzinfo=now.tzinfo)
+    if now.day > (following - month).days:
+        return end.timestamp()
+    return now.replace(year=month.year, month=month.month).timestamp()
 
 
 def _next_month(month: date) -> date:
@@ -92,7 +113,10 @@ def _change(row: dict[str, Any], other: dict[str, Any] | None) -> dict[str, Any]
 
 def monthly(db: DB, trips: list[Any], charges: list[dict[str, Any]], tz: ZoneInfo,
             now: float) -> list[dict[str, Any]]:
-    """One row per calendar month from the first logged data to now, oldest first."""
+    """One row per calendar month from the first logged data to now, oldest first.
+
+    The month so far is compared with the same days of the earlier months.
+    """
     observed = db.one("SELECT MIN(t) t FROM observations")["t"]
     firsts = [r["started_at"] for r in [*trips, *charges]] + ([observed] if observed else [])
     if not firsts:
@@ -113,14 +137,7 @@ def monthly(db: DB, trips: list[Any], charges: list[dict[str, Any]], tz: ZoneInf
         following = _next_month(month)
         start, end = (datetime(d.year, d.month, 1, tzinfo=tz).timestamp() for d in (month, following))
         t, c = by_month.get(month, ([], []))
-        row = totals(t, c)
-        # Nothing measured or priced is unknown, not zero.
-        if t and all(x["energy_kwh"] is None for x in t):
-            row["used_kwh"] = None
-        if c and row["unpriced_charges"] == len(c):
-            row["cost"] = None
-        temps = [x["temp_c"] for x in t if x["temp_c"] is not None]
-        row["temp_c"] = round(sum(temps) / len(temps), 1) if temps else None
+        row = _figures(t, c)
         row["odo_start"], row["odo_end"] = _odometer(db, start, end)
         rows[month] = {
             "month": month.strftime("%Y-%m"),
@@ -131,8 +148,17 @@ def monthly(db: DB, trips: list[Any], charges: list[dict[str, Any]], tz: ZoneInf
         }
         month = following
 
+    def compared(earlier: date, month: date) -> dict[str, Any] | None:
+        """The earlier month; for the month so far, only up to the same day and time."""
+        if month != current or earlier not in rows:
+            return rows.get(earlier)
+        until = _same_point(earlier, datetime.fromtimestamp(now, tz))
+        t, c = ([x for x in items if x["started_at"] < until]
+                for items in by_month.get(earlier, ([], [])))
+        return _figures(t, c)
+
     for month, row in rows.items():
         previous = date(month.year - (month.month == 1), (month.month - 2) % 12 + 1, 1)
-        row["vs_previous"] = _change(row, rows.get(previous))
-        row["vs_last_year"] = _change(row, rows.get(month.replace(year=month.year - 1)))
+        row["vs_previous"] = _change(row, compared(previous, month))
+        row["vs_last_year"] = _change(row, compared(month.replace(year=month.year - 1), month))
     return list(rows.values())

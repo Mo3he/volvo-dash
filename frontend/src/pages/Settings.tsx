@@ -33,6 +33,8 @@ interface VolvoView {
   scopes: string[]
   consent_at: number | null
   auth_error: { at: number; message: string } | null
+  /** Why the last attempt to sign in failed. */
+  sign_in_failed: string | null
   sign_in_until: number | null
   sim: string | null
 }
@@ -44,8 +46,7 @@ function Volvo({ status }: { status: Status }) {
   const [editing, setEditing] = useState(false)
   const [awaiting, setAwaiting] = useState(false)
   const { busy, run, note } = useAction()
-  const params = new URLSearchParams(window.location.search)
-  const callbackError = params.get('volvo_error')
+  const unknownSignIn = new URLSearchParams(window.location.search).get('volvo') === 'unknown'
 
   useEffect(() => {
     if (v) setForm((f) => ({ ...f, client_id: v.client_id, redirect_uri: v.redirect_uri || v.suggested_redirect_uri }))
@@ -109,7 +110,10 @@ function Volvo({ status }: { status: Status }) {
         </span>
       </div>
 
-      {callbackError && <p className="error">Volvo sign-in failed: {callbackError}</p>}
+      {v.sign_in_failed && <p className="error">Volvo sign-in failed: {v.sign_in_failed}</p>}
+      {unknownSignIn && !v.sign_in_failed && (
+        <p className="error">That sign-in was not started from this dashboard, or it is too old. Start again below.</p>
+      )}
       {v.auth_error && (
         <p className="error">
           Volvo stopped accepting the sign-in on {dateTime(v.auth_error.at)} ({v.auth_error.message}). Nothing has been logged since. Sign in again to resume.
@@ -227,7 +231,8 @@ const EVENTS = [
   ['trip_ended', 'Trip ended'],
   ['charge_started', 'Charging started'],
   ['charge_ended', 'Charging ended'],
-  ['needs_reauth', 'Volvo sign-in running out or expired'],
+  ['needs_reauth', 'Logging problems: Volvo sign-in, no data, failed backup'],
+  ['reset_meter', 'Manual trip meter needs a reset'],
 ] as const
 
 function General({ capacity, mqtt }: { capacity: number | null; mqtt: Status['connection']['mqtt'] }) {
@@ -451,7 +456,7 @@ function Places({ status }: { status: Status }) {
                 <td>{p.starts_at ? longDay(p.starts_at) : 'The start'}</td>
                 <td className="right">
                   <button className="btn plain" disabled={busy} onClick={() => {
-                    if (confirm(`Remove the price ${amount(p.price_per_kwh)}? Sessions in that period get the price before it.`)) {
+                    if (confirm(`Remove the price ${amount(p.price_per_kwh)}? Sessions in that period get the price next to it in the list.`)) {
                       run(async () => { await api(`/places/${editing.id}/prices/${p.id}`, 'DELETE'); setForm(blank); reload() })
                     }
                   }}>Remove</button>
@@ -465,7 +470,9 @@ function Places({ status }: { status: Status }) {
         <button
           className="btn primary" disabled={busy || !form.name || !form.lat || !form.lon}
           onClick={() => run(async () => {
-            await api(form.id ? `/places/${form.id}` : '/places', form.id ? 'PUT' : 'POST', form)
+            // An unchanged price stays out, or its hidden date would still count.
+            const { price_per_kwh, price_from, ...place } = form
+            await api(form.id ? `/places/${form.id}` : '/places', form.id ? 'PUT' : 'POST', !form.id || newPrice ? form : place)
             setForm(blank)
             reload()
             return 'Saved.'

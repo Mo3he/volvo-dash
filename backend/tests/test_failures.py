@@ -256,6 +256,25 @@ def test_mqtt_comes_back_after_any_error(bridge, monkeypatch, error):
     assert bridge.broker.connects == 2
 
 
+@pytest.mark.parametrize("away, sent", [(60, ["trip_ended", "locked"]), (7200, ["locked"])])
+def test_events_from_a_short_break_are_sent_afterwards(bridge, away, sent):
+    event = lambda kind: bridge.rig.db.insert("events", {"ts": 1, "type": kind, "detail": "{}"})
+
+    async def scenario():
+        bridge.broker.inbox.put_nowait(aiomqtt.MqttError("gone"))
+        await until(lambda: bridge.bridge.status["state"] == "error")
+        event("trip_ended")
+        bridge.bridge._up -= away
+        bridge.bridge.reconfigure()
+        await until(lambda: bridge.bridge.status["state"] == "connected" and bridge.rig.collector.listeners)
+        await asyncio.sleep(0.02)
+        event("locked")
+        bridge.rig.collector.broadcast()
+        await until(lambda: "locked" in bridge.broker.events())
+    play(bridge, scenario)
+    assert bridge.broker.events() == sent
+
+
 def test_the_end_of_a_trip_with_a_short_stop_is_sent(bridge):
     db = bridge.rig.db
     detector = Detector(db, lambda: 75.0)
@@ -277,6 +296,7 @@ def test_the_end_of_a_trip_with_a_short_stop_is_sent(bridge):
 def test_rebuild_sends_no_old_events_and_misses_no_new_ones(bridge):
     r = bridge.rig
     r.run(2)
+    bridge.bridge.skip_events()  # sent long ago
 
     async def scenario():
         rebuild(r.db, r.collector.capacity)

@@ -9,12 +9,13 @@ RUN npm run build
 FROM python:3.15-slim
 LABEL org.opencontainers.image.description="Self-hosted trip and charging log for Volvo EVs"
 WORKDIR /app
-COPY backend/pyproject.toml ./
+# Exact versions with checksums: the same commit always gives the same image.
+COPY backend/requirements.txt ./
+RUN pip install --no-cache-dir --require-hashes -r requirements.txt
 COPY backend/volvodash ./volvodash
-RUN pip install --no-cache-dir .
 COPY --from=web /web/dist ./static
 ARG VERSION=unknown
-ENV VOLVODASH_VERSION=$VERSION VOLVODASH_STATIC=/app/static VOLVODASH_DATA=/data PORT=8000
+ENV VOLVODASH_VERSION=$VERSION VOLVODASH_STATIC=/app/static VOLVODASH_DATA=/data VOLVODASH_DROP_ROOT=1 PORT=8000
 VOLUME /data
 EXPOSE 8000
 HEALTHCHECK --interval=60s --timeout=5s --retries=3 \

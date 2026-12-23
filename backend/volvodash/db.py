@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -222,8 +223,8 @@ class DB:
     def _copy_before_update(self, version: int) -> None:
         """Keep the database as it was, to go back to the previous release with."""
         folder = Path(self.path).parent / "backups"
-        copy = folder / f"{Path(self.path).stem}-before-update-from-{version}.db"
-        if copy.exists():
+        copy = folder / f"{Path(self.path).stem}-before-update-from-{version}-{time.strftime('%Y-%m-%d')}.db"
+        if copy.exists():  # an update that failed and is tried again
             return
         folder.mkdir(parents=True, exist_ok=True)
         # Under another name until it is complete, so a half copy is never taken for a good one.
@@ -295,7 +296,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # Sends coordinates to OpenStreetMap (addresses) and Open-Meteo (temperature).
     "lookups_enabled": True,
     "webhook_url": "",
-    "webhook_events": ["trip_ended", "charge_started", "charge_ended", "needs_reauth"],
+    # needs_reauth stands for everything that stops the logging.
+    "webhook_events": ["trip_ended", "charge_started", "charge_ended", "needs_reauth", "reset_meter"],
     "mqtt_enabled": False,
     "mqtt_host": "",
     "mqtt_port": 1883,

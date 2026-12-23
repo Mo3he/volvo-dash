@@ -122,6 +122,8 @@ def test_removing_a_price(car):
     assert set(prices(car.at_home())) == {0.2}
     with pytest.raises(HTTPException):
         call(webapp.edit_place, pid, body(**HOME, price_per_kwh=0.3, price_from="soon"))
+    with pytest.raises(HTTPException):
+        call(webapp.edit_place, pid, body(**HOME, price_per_kwh=0.3, price_from="0026-12-23"))
 
 
 def test_updating_an_old_database_changes_no_cost(tmp_path, monkeypatch):
@@ -149,8 +151,35 @@ def test_updating_an_old_database_changes_no_cost(tmp_path, monkeypatch):
     assert [tuple(r) for r in db.q("SELECT place_id, starts_at, price_per_kwh FROM place_prices")] == [(1, 0, 0.14)]
     assert db.insert("events", {"ts": 2, "type": "plugged"}) == 42
 
-    copy = tmp_path / "backups" / "volvodash-before-update-from-5.db"
+    [copy] = (tmp_path / "backups").glob("volvodash-before-update-from-5-*.db")
     assert copy.stat().st_mode & 0o777 == 0o600
     with sqlite3.connect(copy) as c:
         assert c.execute("SELECT price_per_kwh FROM places").fetchone() == (0.14,)
     assert len(list(copy.parent.iterdir())) == 1
+
+
+def test_rebuild_keeps_the_cost_at_a_place_without_a_price(car):
+    call(webapp.delete_place, car.home["id"])
+    call(webapp.add_place, body(**HOME, price_per_kwh=None))
+    before = prices(car.charges())
+    car.db.set("settings", car.db.get("settings") | {"default_price_per_kwh": 0.9})
+    rebuild(car.db, car.collector.capacity)
+    assert [c["place_name"] for c in car.charges()].count("Home") >= 3
+    assert prices(car.charges()) == before
+
+
+def test_a_name_typed_during_the_address_lookup_stays(car):
+    c = car.charges()[0]
+    car.db.update("charges", c["id"], {"place_name": None, "place_id": None, "lat": 1.0, "lon": 1.0})
+
+    class Slow:
+        async def place(self, lat, lon):
+            car.db.update("charges", c["id"], {"place_name": "Hotel", "place_manual": 1})
+            return "Main Street"
+
+        async def temperature(self, *_):
+            return None
+
+    car.collector.enricher.lookups = Slow()
+    asyncio.run(car.collector.enricher.run(car.clock.t))
+    assert car.db.one("SELECT place_name FROM charges WHERE id = ?", c["id"])["place_name"] == "Hotel"

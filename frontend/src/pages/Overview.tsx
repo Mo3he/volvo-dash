@@ -266,6 +266,9 @@ function Checks({ s }: { s: Status }) {
         {st.frontLeftDoor && row('Doors and windows', !open.length, open.length ? `${open.map((k) => OPEN_LABELS[k]).join(', ')} open` : 'All closed')}
         {tyresReported && row('Tyre pressure', !tyres.length, tyres.length ? `Check ${tyres.map((k) => TYRES[k]).join(', ')}` : 'No warnings')}
         {row('Warnings', !warnings.length, warnings.length ? warnings.map((w) => w.replace(/Warning$/, '').replace(/([A-Z])/g, ' $1').toLowerCase()).join(', ') : 'None')}
+        {s.obs?.trip_manual_km != null && row(
+          'Manual trip meter', !s.reset_trip_meter,
+          `${dist(s.obs.trip_manual_km, 0)}${s.reset_trip_meter ? ', reset it in the car' : ''}`)}
         {service && row('Next service', true, `${dist(service.value, 0)}${months ? ` or ${months.value} ${months.unit ?? 'months'}` : ''}`)}
       </div>
     </div>
@@ -284,6 +287,10 @@ const EVENT_TEXT: Record<string, (e: any) => string> = {
   unlocked: () => 'Unlocked',
   needs_reauth: () => 'Volvo sign-in expired',
   sign_in_expiring: (e) => `Volvo sign-in runs out ${e.until ? day(e.until) : 'soon'}`,
+  no_data: (e) => `No data from Volvo since ${dateTime(e.since)}`,
+  data_back: () => 'Data from Volvo is coming in again',
+  backup_failed: () => 'The daily backup failed',
+  reset_meter: (e) => `Manual trip meter at ${dist(e.km, 0)}, reset it in the car`,
   command: (e) => `Sent ${String(e.command).replace(/-/g, ' ')}`,
 }
 
