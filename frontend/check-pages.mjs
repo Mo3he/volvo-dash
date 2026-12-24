@@ -25,7 +25,10 @@ function look() {
   const tabs = document.querySelector('.tabs').getBoundingClientRect()
   if (innerWidth <= 640 && Math.round(tabs.bottom) !== innerHeight) found.push('the tabs are not at the bottom')
   const extra = document.documentElement.scrollWidth - innerWidth
-  if (extra > 0) found.push(`${extra} px too wide`)
+  if (extra > 0) {
+    const out = [...document.querySelectorAll('main *')].filter((e) => e.getBoundingClientRect().right > innerWidth && !e.closest('.scroll *, svg'))
+    found.push(`${extra} px too wide${out.length ? `, at "${out.at(-1).textContent.slice(0, 40)}"` : ''}`)
+  }
   return [...new Set(found)]
 }
 

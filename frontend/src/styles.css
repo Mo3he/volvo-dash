@@ -223,13 +223,14 @@ main { max-width: 1160px; margin: 0 auto; padding: 24px 20px 72px; display: grid
 .btn.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, black); }
 .btn.plain { border-color: transparent; background: none; box-shadow: none; padding: 4px 8px; color: var(--ink-2); }
 .seg {
-  display: inline-flex; padding: 3px; gap: 2px; border-radius: 12px;
+  display: inline-flex; flex-wrap: wrap; padding: 3px; gap: 2px; border-radius: 12px;
   background: var(--wash); border: 1px solid var(--border);
 }
 .seg button {
   border: 0; background: none; padding: 5px 12px; cursor: pointer; color: var(--ink-2);
   font-weight: 550; border-radius: 9px; font-size: 14px;
 }
+@media (max-width: 360px) { main .seg button { padding: 5px 7px; font-size: 13px; } }
 .seg button:hover { color: var(--ink); }
 .seg button.on { background: var(--seg-on); color: var(--ink); box-shadow: 0 1px 3px rgba(14, 17, 22, 0.12); }
 label.field { display: grid; gap: 6px; font-size: 13px; color: var(--ink-2); font-weight: 550; }
@@ -369,7 +370,6 @@ table.plain.months th, table.plain.months td { padding: 4px 0 4px 8px; }
 table.plain.months .right { text-align: right; }
 table.plain.months :first-child { padding-left: 0; }
 table.plain.months tr.on { background: var(--wash); }
-.seg.wrap { flex-wrap: wrap; }
 .login { max-width: 380px; margin: 12vh auto 0; }
 @media (min-width: 521px) { .hero.no-car { grid-template-columns: auto minmax(0, 1fr); } }
 

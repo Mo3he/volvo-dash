@@ -164,7 +164,7 @@ function MonthChart({ months, selected, onSelect }: { months: Month[]; selected:
     <div className="card">
       <div className="card-head">
         <h2>{metric.title} per month</h2>
-        <div className="seg wrap" role="group" aria-label="Chart shows">
+        <div className="seg" role="group" aria-label="Chart shows">
           {METRICS.map((x) => (
             <button key={x.key} className={x.key === key ? 'on' : ''} aria-pressed={x.key === key} onClick={() => setKey(x.key)}>{x.label}</button>
           ))}
