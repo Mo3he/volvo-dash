@@ -10,7 +10,7 @@ let clockOffset = 0 // server time minus browser time, seconds
 export function configure(s: { units: 'km' | 'mi'; currency: string; timezone: string }, serverNow: number) {
   units = s.units
   currency = s.currency
-  timeZone = s.timezone && s.timezone !== 'UTC' ? s.timezone : undefined
+  timeZone = s.timezone || undefined // the server's zone, as its days and months are in it
   clockOffset = serverNow - Date.now() / 1000
 }
 

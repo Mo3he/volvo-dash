@@ -32,8 +32,40 @@ jobs:
         working-directory: frontend
         run: npm ci && npm run build
 
+  pages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Build
+        run: |
+          pip install --require-hashes -r backend/requirements.txt
+          cd frontend && npm ci && npm run build
+          npx playwright install --with-deps webkit
+      - name: Pages on a phone, in Safari's engine
+        env:
+          VOLVODASH_SIM: ex40
+          VOLVODASH_SIM_HISTORY_DAYS: 5
+          VOLVODASH_NO_AUTH: 1
+          VOLVODASH_TLS: "off"
+          VOLVODASH_STATIC: ${{ github.workspace }}/frontend/dist
+          VOLVODASH_DATA: ${{ runner.temp }}/data
+          HOST: 127.0.0.1
+        run: |
+          mkdir -p "$VOLVODASH_DATA"
+          (cd backend && exec python -m volvodash) &
+          cd frontend && npm run check:pages
+
   image:
-    needs: test
+    needs: [test, pages]
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:

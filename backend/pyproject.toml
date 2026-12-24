@@ -1,6 +1,6 @@
 [project]
 name = "volvodash"
-version = "0.1.5"
+version = "0.1.6"
 description = "Self-hosted trip and charging log for Volvo EVs"
 requires-python = ">=3.11"
 dependencies = [

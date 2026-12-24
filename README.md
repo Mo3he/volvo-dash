@@ -238,6 +238,7 @@ log still has everything: fix the rule in `detect.py`, add a test, Rebuild.
 ```sh
 cd backend && .venv/bin/pytest     # simulated car end to end, both reporting modes
 cd frontend && npm run dev         # hot reload on :5173, proxies /api to :8000
+cd frontend && npm run check:pages # phone layout in Safari's engine, needs the simulator on :8000
 ```
 
 The image installs the exact versions in `backend/requirements.txt`. After a

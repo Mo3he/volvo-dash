@@ -1,12 +1,13 @@
 {
   "name": "volvo-dash-frontend",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.1.6",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check:pages": "node check-pages.mjs"
   },
   "dependencies": {
     "leaflet": "^1.9.4",
@@ -19,6 +20,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^6.1.2",
+    "playwright": "^1.66.1",
     "typescript": "^7.0.2",
     "vite": "^8.3.3"
   }
