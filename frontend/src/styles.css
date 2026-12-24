@@ -104,10 +104,15 @@ button, input, select, textarea { font: inherit; color: inherit; }
 /* Shell */
 .topbar {
   position: sticky; top: 0; z-index: 1000;
-  background: color-mix(in srgb, var(--page) 82%, transparent);
-  backdrop-filter: saturate(1.6) blur(14px);
-  -webkit-backdrop-filter: saturate(1.6) blur(14px);
+  padding-top: env(safe-area-inset-top); /* the phone's status bar, from the Home Screen */
   border-bottom: 1px solid var(--border);
+}
+/* Not on .topbar itself: a blur there would hold the phone's bottom bar inside it. */
+.topbar::before {
+  content: ""; position: absolute; inset: 0; z-index: -1;
+  background: color-mix(in srgb, var(--page) 82%, transparent);
+  -webkit-backdrop-filter: saturate(1.6) blur(14px);
+  backdrop-filter: saturate(1.6) blur(14px);
 }
 .topbar-inner {
   max-width: 1160px; margin: 0 auto; padding: 0 20px;
@@ -150,8 +155,8 @@ main { max-width: 1160px; margin: 0 auto; padding: 24px 20px 72px; display: grid
     justify-content: space-around; gap: 0;
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
     background: color-mix(in srgb, var(--surface) 88%, transparent);
-    backdrop-filter: saturate(1.6) blur(14px);
     -webkit-backdrop-filter: saturate(1.6) blur(14px);
+    backdrop-filter: saturate(1.6) blur(14px);
     border-top: 1px solid var(--border);
   }
   .tabs a {
