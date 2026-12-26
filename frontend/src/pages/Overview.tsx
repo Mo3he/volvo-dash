@@ -66,7 +66,7 @@ export function Overview({ status: s }: { status: Status }) {
         </div>
         <div className="row">
           {refresh.note}
-          <button className="btn" disabled={refresh.busy || !c.connected} onClick={() => refresh.run(() => api('/refresh', 'POST'))}>
+          <button className="btn" disabled={refresh.busy || !c.connected} onClick={() => refresh.run(async () => { await api('/refresh', 'POST') })}>
             {refresh.busy ? 'Checking…' : 'Check now'}
           </button>
         </div>

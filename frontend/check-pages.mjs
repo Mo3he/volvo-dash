@@ -1,6 +1,6 @@
 // Opens every page of a running dashboard in Safari's engine, at phone and desktop
 // size. Fails when a tab or header button is covered or cut off, when a page is
-// wider than the screen, or when a page throws an error.
+// wider than the screen, or when a page throws an error, also after "Check now".
 import { webkit } from 'playwright'
 
 const base = process.env.DASHBOARD ?? 'http://127.0.0.1:8000'
@@ -52,6 +52,12 @@ for (const [width, height] of sizes) {
       await page.evaluate((top) => scrollTo(0, top), y)
       await page.waitForTimeout(100)
       for (const text of await page.evaluate(look)) report(`${text} (scrolled ${y})`)
+    }
+    if (path === '/') {
+      const button = page.getByRole('button', { name: 'Check now' })
+      await button.click()
+      await page.waitForTimeout(1500)
+      if (!(await button.isVisible())) report('gone after "Check now"')
     }
   }
   await page.close()

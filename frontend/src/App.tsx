@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useMemo, useState } from 'react'
 import { api, useLive, type Status } from './api'
 import { Icon, type IconName, Link, ThemeSwitch, useAction, usePath } from './components'
+import { Crash } from './Crash'
 import { ago, configure, dateTime, day, now } from './format'
 import { Charging } from './pages/Charging'
 import { Monthly } from './pages/Monthly'
@@ -133,7 +134,7 @@ function Shell() {
             </span>
           </div>
         )}
-        {page}
+        <Crash key={path}>{page}</Crash>
       </main>
     </>
   )

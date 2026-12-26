@@ -6,7 +6,8 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T = any>(path: string, method = 'GET', body?: unknown): Promise<T> {
+// Without a named type the answer is unknown, so the compiler refuses to show it as text.
+export async function api<T = unknown>(path: string, method = 'GET', body?: unknown): Promise<NoInfer<T>> {
   const r = await fetch(`/api${path}`, {
     method,
     headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
